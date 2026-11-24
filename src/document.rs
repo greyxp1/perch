@@ -4,6 +4,7 @@ use crate::{
     shm::{Frame, Pixels, oriented},
 };
 use fast_image_resize::{
+    MulDiv,
     PixelType::U8x4,
     ResizeOptions, Resizer,
     images::{CroppedImageMut, Image, ImageRef},
@@ -15,7 +16,7 @@ use image::{
 use rustix::fs::{self, Mode, OFlags};
 use std::{
     fs::File,
-    io::{BufReader, Read, Seek},
+    io::{BufReader, BufWriter, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -402,6 +403,33 @@ impl Source {
             }
         };
         render_frame(frame, crop, view, (x, y, w, h))
+    }
+    /// Writes the still image at its original size as an sRGB PNG.
+    pub fn write_png(&self, output: impl Write, swap: bool) -> Result<()> {
+        let (width, height) = self.size;
+        let view = View {
+            width,
+            height,
+            left: 0.0,
+            top: 0.0,
+            span_width: f64::from(width),
+            span_height: f64::from(height),
+        };
+        let frame = self.render(view, None, swap, &|| false)?;
+        let mut rgba = frame.map()?.to_vec();
+        if swap {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+        }
+        MulDiv::default()
+            .divide_alpha_inplace(&mut Image::from_slice_u8(width, height, &mut rgba, U8x4)?)?;
+        let mut encoder = png::Encoder::new(BufWriter::new(output), width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_compression(png::Compression::Fastest);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&rgba)?;
+        Ok(writer.finish()?)
     }
     fn raster_region(
         &self,

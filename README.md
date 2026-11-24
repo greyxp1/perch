@@ -14,6 +14,7 @@ Your compositor must support xdg-shell v4 and viewporter.
 - Tab: toggle inspection, where left drag pans and the wheel zooms
 - Home: fit the image
 - End: show at original size
+- Ctrl+C: copy the image
 
 ## Usage
 

@@ -1,5 +1,5 @@
 use super::{App, Seat, Shape, Work, worker::Worker};
-use crate::{Result, ipc, shm::Frame};
+use crate::{Result, document::Source, ipc, shm::Frame};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
@@ -12,10 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 use wayland_client::{
-    Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
+    Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
     protocol::{
-        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat,
-        wl_shm, wl_shm_pool, wl_surface,
+        wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
+        wl_data_offer, wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_surface,
     },
 };
 use wayland_protocols::{
@@ -97,10 +98,13 @@ dispatch!(
                     state.cursor_shapes = Some(manager);
                 }
                 "wl_seat" if version >= 5 => {
+                    let wl: wl_seat::WlSeat = registry.bind(name, 5, qh, name);
+                    let data_device = (state.data_manager.as_ref())
+                        .map(|manager| manager.get_data_device(&wl, qh, name));
                     state.seats.insert(
                         name,
                         Seat {
-                            wl: registry.bind(name, 5, qh, name),
+                            wl,
                             pointer: None,
                             keyboard: None,
                             pin: None,
@@ -111,6 +115,8 @@ dispatch!(
                             repeat_rate: 0,
                             repeat_delay: 0,
                             repeating: None,
+                            data_device,
+                            offer: None,
                             cursor: None,
                             enter: 0,
                             shape: None,
@@ -118,6 +124,14 @@ dispatch!(
                             wheel: Default::default(),
                         },
                     );
+                }
+                "wl_data_device_manager" if version >= 3 => {
+                    let manager: wl_data_device_manager::WlDataDeviceManager =
+                        registry.bind(name, 3, qh, ());
+                    for (&name, seat) in &mut state.seats {
+                        seat.data_device = Some(manager.get_data_device(&seat.wl, qh, name));
+                    }
+                    state.data_manager = Some(manager);
                 }
                 _ => {}
             },
@@ -131,6 +145,12 @@ dispatch!(
                     }
                     if let Some(keyboard) = seat.keyboard {
                         keyboard.release();
+                    }
+                    if let Some(offer) = seat.offer {
+                        offer.destroy();
+                    }
+                    if let Some(device) = seat.data_device {
+                        device.release();
                     }
                     seat.wl.release();
                 }
@@ -312,7 +332,7 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
         _ => {}
     }
 });
-dispatch!(wl_keyboard::WlKeyboard, u32, |state, _, event, name, _| {
+dispatch!(wl_keyboard::WlKeyboard, u32, |state, _, event, name, qh| {
     let Some(seat) = state.seats.get_mut(name) else {
         return;
     };
@@ -367,6 +387,7 @@ dispatch!(wl_keyboard::WlKeyboard, u32, |state, _, event, name, _| {
             seat.repeating = None;
         }
         wl_keyboard::Event::Key {
+            serial,
             key,
             state: WEnum::Value(pressed),
             ..
@@ -381,10 +402,11 @@ dispatch!(wl_keyboard::WlKeyboard, u32, |state, _, event, name, _| {
                         (
                             keys.key_get_one_sym(code.into()).raw(),
                             keys.get_keymap().key_repeats(code.into()),
+                            keys.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE),
                         )
                     })
                 });
-                if let Some((symbol, repeats)) = symbol {
+                if let Some((symbol, repeats, ctrl)) = symbol {
                     if repeats {
                         seat.repeating = None;
                     }
@@ -398,7 +420,11 @@ dispatch!(wl_keyboard::WlKeyboard, u32, |state, _, event, name, _| {
                             Instant::now() + Duration::from_millis(seat.repeat_delay as u64),
                         ));
                     }
-                    state.key(id, symbol);
+                    if ctrl && matches!(symbol, keysyms::KEY_c | keysyms::KEY_C) {
+                        state.copy(id, *name, serial, qh);
+                    } else {
+                        state.key(id, symbol);
+                    }
                 }
             }
         }
@@ -415,6 +441,58 @@ dispatch!(wl_callback::WlCallback, u64, |state, callback, _, id, _| {
     }
 });
 
+impl Dispatch<wl_data_device::WlDataDevice, u32> for App {
+    fn event(
+        state: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        name: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // Perch never pastes, so each offer is destroyed once a newer one has replaced it.
+        if let wl_data_device::Event::DataOffer { id } = event {
+            match state.seats.get_mut(name) {
+                Some(seat) => {
+                    if let Some(old) = seat.offer.replace(id) {
+                        old.destroy();
+                    }
+                }
+                None => id.destroy(),
+            }
+        }
+    }
+    event_created_child!(App, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+dispatch!(
+    wl_data_source::WlDataSource,
+    Arc<Source>,
+    |state, data, event, source, _| {
+        match event {
+            wl_data_source::Event::Send { fd, .. } => {
+                let (source, swap) = (source.clone(), !state.abgr);
+                // Encoding or a slow paste target only holds up this thread.
+                let _ = std::thread::Builder::new()
+                    .name("perch-paste".into())
+                    .spawn(move || {
+                        if let Ok(flags) = rustix::fs::fcntl_getfl(&fd) {
+                            let flags = flags - rustix::fs::OFlags::NONBLOCK;
+                            let _ = rustix::fs::fcntl_setfl(&fd, flags);
+                        }
+                        if let Err(error) = source.write_png(File::from(fd), swap) {
+                            eprintln!("perch: {error}");
+                        }
+                    });
+            }
+            wl_data_source::Event::Cancelled => data.destroy(),
+            _ => {}
+        }
+    }
+);
+delegate_noop!(App: ignore wl_data_offer::WlDataOffer);
+delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
 dispatch!(wl_surface::WlSurface, u64, |state, _, event, id, _| {
     if let wl_surface::Event::PreferredBufferScale { factor } = event

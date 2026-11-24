@@ -13,7 +13,8 @@ use std::{
 use wayland_client::{
     Proxy, QueueHandle,
     protocol::{
-        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_seat, wl_shm, wl_surface,
+        wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
+        wl_data_offer, wl_keyboard, wl_pointer, wl_seat, wl_shm, wl_surface,
     },
 };
 use wayland_protocols::{
@@ -46,6 +47,9 @@ struct Seat {
     repeat_rate: i32,
     repeat_delay: i32,
     repeating: Option<(u32, u32, Instant)>,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    /// The newest offer from other clients, kept only to destroy it once replaced.
+    offer: Option<wl_data_offer::WlDataOffer>,
     cursor: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     /// The serial of the latest pointer enter, which setting the cursor needs.
     enter: u32,
@@ -241,6 +245,7 @@ struct App {
     worker: Option<Worker>,
     next_id: u64,
     abgr: bool,
+    data_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     cursor_shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
 }
 impl App {
@@ -396,6 +401,17 @@ impl App {
             pin.index = pin.loaded_index;
             pin.title();
             self.preload(id);
+        }
+    }
+    /// Offers the image to the clipboard of `seat`, encoding it only when pasted.
+    fn copy(&self, id: u64, seat: u32, serial: u32, qh: &QueueHandle<Self>) {
+        if let Some(manager) = &self.data_manager
+            && let Some(device) = &self.seats[&seat].data_device
+            && let Some(pin) = self.pins.get(&id)
+        {
+            let source = manager.create_data_source(qh, pin.source.clone());
+            source.offer("image/png".into());
+            device.set_selection(Some(&source), serial);
         }
     }
     fn key(&mut self, id: u64, key: u32) {
