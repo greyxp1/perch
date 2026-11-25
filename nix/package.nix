@@ -50,13 +50,18 @@ let
     ];
     postInstall = "";
   });
+  # Highway's test suite compiles thousands of SIMD tests and hits an SVE2 abort on aarch64 runners.
+  hwy = libhwy.overrideAttrs (old: {
+    cmakeFlags = (old.cmakeFlags or []) ++ ["-DHWY_ENABLE_TESTS=OFF" "-DHWY_ENABLE_EXAMPLES=OFF"];
+    doCheck = false;
+  });
   # Only the encoder is used. Jxl-oxide decodes.
-  jxl = (libjxl.override {enablePlugins = false;}).overrideAttrs (old: {
+  jxl = (libjxl.override {enablePlugins = false; libhwy = hwy;}).overrideAttrs (old: {
     outputs = ["out" "dev"];
     nativeBuildInputs = [cmake pkg-config];
     depsBuildBuild = [];
     buildInputs = [];
-    propagatedBuildInputs = [brotli libhwy cms];
+    propagatedBuildInputs = [brotli hwy cms];
     cmakeFlags = lib.remove "-DJPEGXL_FORCE_SYSTEM_GTEST=ON" old.cmakeFlags ++ [
       "-DJPEGXL_ENABLE_TOOLS=OFF" "-DJPEGXL_ENABLE_BENCHMARK=OFF" "-DJPEGXL_ENABLE_EXAMPLES=OFF"
       "-DJPEGXL_ENABLE_DOXYGEN=OFF" "-DJPEGXL_ENABLE_MANPAGES=OFF" "-DJPEGXL_ENABLE_TCMALLOC=OFF"
