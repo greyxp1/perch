@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use wayland_client::{
-    QueueHandle,
+    Proxy, QueueHandle,
     protocol::{
         wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
         wl_data_offer, wl_data_source, wl_keyboard, wl_pointer, wl_seat, wl_shm, wl_surface,
@@ -31,6 +31,7 @@ use xkbcommon::xkb;
 
 mod editor;
 mod hud;
+mod inspect;
 mod wayland;
 mod worker;
 
@@ -58,6 +59,8 @@ struct Seat {
     enter: u32,
     /// The cursor last set since then.
     shape: Option<Shape>,
+    scroll: inspect::Scroll,
+    wheel: inspect::Wheel,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Work {
@@ -96,8 +99,11 @@ struct Pin {
     editor: Option<Box<editor::Editor>>,
     /// The latest rendered frame, shown under the HUD and toast.
     base: Option<Arc<Frame>>,
+    /// The image area the base shows, unless it is an edit preview.
+    shown: Option<View>,
+    motion: Option<inspect::Motion>,
     toast: Option<(String, Instant)>,
-    /// Whether the HUD or toast changed since the last commit.
+    /// Whether the HUD, toast or inspected view changed since the last commit.
     redraw: bool,
     hud: hud::Cache,
 }
@@ -156,7 +162,7 @@ impl Pin {
     fn initial_size(&mut self) {
         self.zoom = self.fit();
         self.size_to_zoom();
-        self.inspect = false;
+        (self.inspect, self.motion) = (false, None);
         self.center_image();
     }
     fn constraints(&self) {
@@ -179,32 +185,28 @@ impl Pin {
         };
     }
     fn view(&self) -> View {
-        let inspect = self.inspect.then_some((self.zoom, self.center));
-        view(self.source.size, self.size, self.scale, inspect)
-    }
-    fn zoom(&mut self, value: f64) {
-        let (minimum, maximum) = if self.inspect {
-            (self.fit_in(self.size, 1.0), 8.0)
+        if self.inspect {
+            self.inspect_view()
         } else {
-            (
-                0.05_f64.min(self.fit()),
-                self.fit_in(self.bounds, 1.0).min(8.0),
-            )
-        };
+            view(self.source.size, self.size, self.scale)
+        }
+    }
+    /// Resizes the window outside inspection.
+    fn zoom(&mut self, value: f64) {
+        let (minimum, maximum) = (
+            0.05_f64.min(self.fit()),
+            self.fit_in(self.bounds, 1.0).min(8.0),
+        );
         let zoom = (self.zoom * 1.1_f64.powf(-value / 15.0)).clamp(minimum, maximum.max(minimum));
         if zoom == self.zoom {
             return;
         }
         self.zoom = zoom;
-        if self.inspect {
-            self.clamp_center();
-        } else {
-            self.size_to_zoom();
-            self.constraints();
-            if self.buffer.is_some() {
-                self.viewport.set_destination(self.size.0, self.size.1);
-                self.surface.commit();
-            }
+        self.size_to_zoom();
+        self.constraints();
+        if self.buffer.is_some() {
+            self.viewport.set_destination(self.size.0, self.size.1);
+            self.surface.commit();
         }
         self.invalidate();
     }
@@ -328,6 +330,8 @@ impl App {
             visible: true,
             editor: None,
             base: None,
+            shown: None,
+            motion: None,
             toast: None,
             redraw: false,
             hud: hud::Cache::default(),
@@ -481,12 +485,14 @@ impl App {
                 pin.invalidate();
                 pin.title();
             }
+            // Entering renders a buffer to pan and zoom without the worker, while the current
+            // one stands in for it.
             keysyms::KEY_Tab => {
                 pin.inspect = !pin.inspect;
-                if !pin.inspect {
-                    pin.zoom = pin.fit_in(pin.size, 1.0);
-                }
+                pin.motion = None;
+                pin.zoom = pin.fit_in(pin.size, 1.0);
                 pin.center_image();
+                pin.redraw = true;
                 pin.invalidate();
                 pin.title();
             }
@@ -506,13 +512,15 @@ impl App {
                     pin.fit()
                 };
                 if pin.inspect {
+                    pin.motion = None;
                     pin.center_image();
                     pin.clamp_center();
+                    pin.redraw = true;
                 } else {
                     pin.size_to_zoom();
                     pin.constraints();
+                    pin.invalidate();
                 }
-                pin.invalidate();
             }
             _ => {}
         }
@@ -562,6 +570,7 @@ impl App {
                     pin.title();
                     match frame {
                         Some((view, frame)) if view == pin.view() => {
+                            pin.shown = Some(view);
                             self.present(id, frame, None, false, qh)
                         }
                         _ => pin.work = Work::Render,
@@ -569,9 +578,13 @@ impl App {
                 }
                 Ok(Output::Rendered {
                     frame,
+                    view,
                     delay,
                     stepped,
-                }) => self.present(id, frame, delay, stepped, qh),
+                }) => {
+                    pin.shown = Some(view);
+                    self.present(id, frame, delay, stepped, qh)
+                }
                 Err(error) => {
                     eprintln!("perch: {error}");
                     pin.index = pin.loaded_index;
@@ -599,29 +612,48 @@ impl App {
             return;
         };
         let shm = (self.shm.as_ref().unwrap(), self.abgr);
+        pin.settle();
         let overlay = pin.overlay().then(|| {
             let mut cache = std::mem::take(&mut pin.hud);
             let buffer = hud::compose(pin, &mut cache, &base, &mut self.labels, shm, qh);
             pin.hud = cache;
             buffer.inspect_err(|error| eprintln!("perch: {error}")).ok()
         });
-        let buffer = overlay.flatten().unwrap_or_else(|| {
-            pin.hud = hud::Cache::default();
-            let size = (base.width, base.height);
-            wayland::buffer(shm.0, &base.file, size, shm.1, qh, ())
-        });
-        if let Some(old) = pin.buffer.replace(buffer.clone())
-            && !hud::pooled(&old)
-        {
-            old.destroy();
+        let (buffer, source) = match overlay.flatten() {
+            Some(buffer) => (Some(buffer), None),
+            None => {
+                pin.hud = hud::Cache::default();
+                // Inspection keeps the attached buffer, so the compositor pans and zooms it
+                // without another copy or upload.
+                let attached = (pin.buffer.as_ref())
+                    .and_then(|b| b.data::<Arc<Frame>>())
+                    .is_some_and(|frame| Arc::ptr_eq(frame, &base));
+                let size = (base.width, base.height);
+                let buffer = (!attached)
+                    .then(|| wayland::buffer(shm.0, &base.file, size, shm.1, qh, base.clone()));
+                (buffer, pin.source_rect())
+            }
+        };
+        if let Some(buffer) = buffer {
+            if let Some(old) = pin.buffer.replace(buffer.clone())
+                && !hud::pooled(&old)
+            {
+                old.destroy();
+            }
+            pin.surface.attach(Some(&buffer), 0, 0);
+            pin.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         }
+        let [x, y, w, h] = source.unwrap_or([-1.0; 4]);
+        pin.viewport.set_source(x, y, w, h);
         pin.viewport.set_destination(pin.size.0, pin.size.1);
-        pin.surface.attach(Some(&buffer), 0, 0);
-        pin.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         pin.redraw = false;
-        // Pointer motion arrives far faster than displays refresh, so overlays redraw once
-        // the compositor asks for the next frame.
-        if pin.overlay() && pin.callback.is_none() {
+        if pin.inspect && pin.work == Work::Idle && !pin.covered() && pin.shown != Some(pin.view())
+        {
+            pin.work = Work::Render;
+        }
+        // Pointer motion arrives far faster than displays refresh, so overlays and inspected
+        // views redraw once the compositor asks for the next frame.
+        if (pin.overlay() || pin.inspect) && pin.callback.is_none() {
             pin.arm_callback(id, qh);
         }
     }
@@ -749,7 +781,7 @@ impl App {
         // with a 250 ms fallback if the compositor withholds callbacks while occluded.
         let redraws: Vec<_> = (self.pins.iter())
             .filter(|(_, pin)| {
-                pin.redraw
+                (pin.redraw || pin.motion.is_some())
                     && pin.base.is_some()
                     && (pin.callback.as_ref()).is_none_or(|(_, armed)| {
                         now.saturating_duration_since(*armed) >= Duration::from_millis(250)
@@ -779,7 +811,7 @@ impl App {
             let toast = pin.toast.as_ref().map(|(_, until)| *until);
             // Background removal reports progress through shared state.
             let cutting = pin.cutting().then(|| now + Duration::from_millis(200));
-            let stalled = (pin.redraw && pin.base.is_some())
+            let stalled = ((pin.redraw || pin.motion.is_some()) && pin.base.is_some())
                 .then(|| {
                     pin.callback
                         .as_ref()

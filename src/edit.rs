@@ -15,13 +15,12 @@ pub struct EditState {
     /// edit, leaving everything outside it transparent.
     pub cutout: Option<Rect>,
     pub crop: Option<Rect>,
-    /// Clockwise quarter turns, applied before the flips.
-    pub turns: u8,
+    /// Mirrors of the source, applied before the rotation.
     pub flip_h: bool,
     pub flip_v: bool,
-    /// Clockwise rotation in tenths of a degree after the quarter turns and flips, zoomed
-    /// so the rotated image still fills the frame.
-    pub straighten: i16,
+    /// Clockwise rotation in tenths of a degree, from -1800 to 1800. Quarter turns stay
+    /// lossless and the rest zooms so the rotated image still fills the frame.
+    pub rotate: i16,
     /// Output size after cropping.
     pub resize: Option<(u32, u32)>,
     pub brightness: i8,
@@ -32,9 +31,28 @@ impl EditState {
     pub fn is_identity(&self) -> bool {
         *self == Self::default()
     }
+    /// Clockwise quarter turns before the flips that match the nearest quarter turn after
+    /// them. A single flip reverses the turn, while both together are a half turn.
+    pub fn turns(&self) -> u8 {
+        let quarter = quarter(self.rotate);
+        let quarter = if self.flip_h != self.flip_v {
+            -quarter
+        } else {
+            quarter
+        };
+        quarter.rem_euclid(4) as u8
+    }
+    /// The rotation beyond the nearest quarter turn, within ±45°.
+    fn straighten(&self) -> i16 {
+        self.rotate - 900 * quarter(self.rotate)
+    }
     /// The size of `size` after rotating.
     pub fn oriented(&self, (w, h): (u32, u32)) -> (u32, u32) {
-        if self.turns % 2 == 1 { (h, w) } else { (w, h) }
+        if self.turns() % 2 == 1 {
+            (h, w)
+        } else {
+            (w, h)
+        }
     }
     pub fn cropped(&self, size: (u32, u32)) -> (u32, u32) {
         self.crop.map_or(self.oriented(size), |c| (c.2, c.3))
@@ -52,20 +70,26 @@ impl EditState {
         }
     }
 
-    /// Rotates the result a quarter turn, carrying the crop and resize along.
-    pub fn rotate(&mut self, size: (u32, u32), clockwise: bool) {
-        let (w, h) = self.oriented(size);
-        self.crop = self.crop.map(|(x, y, cw, ch)| {
-            if clockwise {
-                (h - y - ch, x, ch, cw)
-            } else {
-                (y, w - x - cw, ch, cw)
-            }
-        });
-        self.resize = self.resize.map(|(w, h)| (h, w));
-        // A flip after a quarter turn is the other flip before it.
-        (self.flip_h, self.flip_v) = (self.flip_v, self.flip_h);
-        self.turns = (self.turns + if clockwise { 1 } else { 3 }) % 4;
+    /// Rotates the result a quarter turn, wrapping within ±180°.
+    pub fn turn(&mut self, size: (u32, u32), clockwise: bool) {
+        let rotate = self.rotate + if clockwise { 900 } else { -900 };
+        let rotate = match rotate {
+            1801.. => rotate - 3600,
+            ..-1800 => rotate + 3600,
+            _ => rotate,
+        };
+        self.set_rotate(size, rotate);
+    }
+
+    /// Sets the rotation, carrying the crop and resize along each quarter turn of the frame.
+    pub fn set_rotate(&mut self, size: (u32, u32), rotate: i16) {
+        let (mut w, mut h) = self.oriented(size);
+        for _ in 0..(quarter(rotate) - quarter(self.rotate)).rem_euclid(4) {
+            self.crop = self.crop.map(|(x, y, cw, ch)| (h - y - ch, x, ch, cw));
+            self.resize = self.resize.map(|(w, h)| (h, w));
+            (w, h) = (h, w);
+        }
+        self.rotate = rotate;
     }
 
     /// Mirrors the result, carrying the crop along.
@@ -79,16 +103,16 @@ impl EditState {
             }
         });
         // A mirrored rotation turns the other way.
-        self.straighten = -self.straighten;
+        self.rotate = -self.rotate;
         if horizontal {
             self.flip_h = !self.flip_h;
         } else {
             self.flip_v = !self.flip_v;
         }
-        // Both flips are a half turn, which keeps identical results equal.
+        // Both flips are a half turn of the same frame, which keeps identical results equal.
         if self.flip_h && self.flip_v {
             (self.flip_h, self.flip_v) = (false, false);
-            self.turns = (self.turns + 2) % 4;
+            self.rotate += if self.rotate > 0 { -1800 } else { 1800 };
         }
     }
 
@@ -126,7 +150,7 @@ impl EditState {
         {
             return Err("the crop is outside the image".into());
         }
-        if self.straighten != 0 {
+        if self.straighten() != 0 {
             return self.render_straightened(raster, (x, y, w, h), size);
         }
         // Resizing commutes with rotating and flipping, so the crop resizes in
@@ -182,7 +206,7 @@ impl EditState {
         let side = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
         let base = Self {
             crop: Some(bounds),
-            straighten: 0,
+            rotate: self.rotate - self.straighten(),
             ..*self
         }
         .render(raster, Some((side(bw), side(bh))))?;
@@ -254,14 +278,14 @@ impl EditState {
 
     /// How much the straightened image is enlarged so that it fills `frame`.
     fn zoom(&self, (w, h): (u32, u32)) -> f64 {
-        let (sin, cos) = (f64::from(self.straighten) / 10.0).to_radians().sin_cos();
+        let (sin, cos) = (f64::from(self.straighten()) / 10.0).to_radians().sin_cos();
         // The frame corners must stay inside the rotated image.
         cos + sin.abs() * (f64::from(w) / f64::from(h)).max(f64::from(h) / f64::from(w))
     }
 
     /// Maps a point of the straightened `frame` back into the oriented image.
     fn unstraighten(&self, frame: (u32, u32)) -> impl Fn(f64, f64) -> (f64, f64) {
-        let (sin, cos) = (f64::from(self.straighten) / 10.0).to_radians().sin_cos();
+        let (sin, cos) = (f64::from(self.straighten()) / 10.0).to_radians().sin_cos();
         let zoom = self.zoom(frame);
         let (cx, cy) = (f64::from(frame.0) / 2.0, f64::from(frame.1) / 2.0);
         move |x, y| {
@@ -292,7 +316,7 @@ impl EditState {
     pub fn region(&self, size: (u32, u32)) -> Rect {
         let frame = self.oriented(size);
         let crop = self.crop.unwrap_or((0, 0, frame.0, frame.1));
-        let crop = if self.straighten == 0 {
+        let crop = if self.straighten() == 0 {
             crop
         } else {
             self.straightened_bounds(crop, frame)
@@ -311,7 +335,7 @@ impl EditState {
         }
         // Each step undoes one clockwise turn of an image `width` wide.
         let mut width = fw;
-        for _ in 0..self.turns {
+        for _ in 0..self.turns() {
             (x, y, w, h) = (y, width - x - w, h, w);
             width = if width == fw { fh } else { fw };
         }
@@ -320,7 +344,8 @@ impl EditState {
 
     /// Rotates and flips pixels of the unrotated size `(w, h)`.
     fn orient(&self, w: u32, h: u32, rgba: &[u8]) -> (u32, u32, Vec<u8>) {
-        if self.turns == 0 && !self.flip_h && !self.flip_v {
+        let turns = self.turns();
+        if turns == 0 && !self.flip_h && !self.flip_v {
             return (w, h, rgba.to_vec());
         }
         let (ow, oh) = self.oriented((w, h));
@@ -334,7 +359,7 @@ impl EditState {
                 y = i64::from(oh) - 1 - y;
             }
             let mut width = i64::from(ow);
-            for _ in 0..self.turns {
+            for _ in 0..turns {
                 let height = if width == i64::from(ow) {
                     i64::from(oh)
                 } else {
@@ -383,6 +408,11 @@ impl EditState {
             }
         }
     }
+}
+
+/// The nearest quarter turn to `rotate`, from -2 to 2, breaking 45° ties consistently.
+fn quarter(rotate: i16) -> i16 {
+    (i32::from(rotate) + 450).div_euclid(900) as i16
 }
 
 /// Edits with bounded undo and redo.

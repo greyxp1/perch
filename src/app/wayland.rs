@@ -1,4 +1,5 @@
 use super::{App, Seat, Work, editor::Clip, hud, worker::Worker};
+use crate::shm::Frame;
 use crate::{Result, ipc};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -129,6 +130,8 @@ dispatch!(
                             cursor: None,
                             enter: 0,
                             shape: None,
+                            scroll: Default::default(),
+                            wheel: Default::default(),
                         },
                     );
                 }
@@ -293,10 +296,7 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
             {
                 state.edit_motion(id, (surface_x, surface_y));
             } else if dragging && let Some(pin) = pin.and_then(|id| state.pins.get_mut(&id)) {
-                pin.center.0 -= (surface_x - old.0) / pin.zoom;
-                pin.center.1 -= (surface_y - old.1) / pin.zoom;
-                pin.clamp_center();
-                pin.invalidate();
+                pin.pan((surface_x - old.0, surface_y - old.1));
             }
         }
         wl_pointer::Event::Button {
@@ -319,9 +319,13 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
                 }
                 0x110 if editing && state.edit_press(id, position) => {}
                 0x110 => {
-                    if let Some(pin) = state.pins.get(&id) {
+                    if let Some(pin) = state.pins.get_mut(&id) {
                         if pin.inspect {
-                            state.seats.get_mut(name).unwrap().dragging = true;
+                            // Panning takes over from a zoom animation where it is.
+                            pin.stop();
+                            let seat = state.seats.get_mut(name).unwrap();
+                            seat.dragging = true;
+                            seat.wheel.reset();
                         } else {
                             pin.toplevel._move(&wl, serial);
                         }
@@ -332,15 +336,33 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
                 _ => {}
             }
         }
+        wl_pointer::Event::AxisSource {
+            axis_source: WEnum::Value(source),
+        } => seat.scroll.wheel = source == wl_pointer::AxisSource::Wheel,
+        wl_pointer::Event::AxisDiscrete {
+            axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+            discrete,
+        } => seat.scroll.steps += discrete,
         wl_pointer::Event::Axis {
             axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
             value,
             ..
-        } => {
-            if let Some(pin) = seat.pin.and_then(|id| state.pins.get_mut(&id))
+        } => seat.scroll.value += value,
+        wl_pointer::Event::Frame => {
+            let scroll = std::mem::take(&mut seat.scroll);
+            if scroll.value != 0.0
+                && let Some(pin) = seat.pin.and_then(|id| state.pins.get_mut(&id))
                 && !pin.editing()
             {
-                pin.zoom(value);
+                if pin.inspect {
+                    if !seat.dragging {
+                        let delta = seat.wheel.delta(&scroll, Instant::now());
+                        pin.zoom_by((-delta * 0.0006).exp(), seat.position);
+                    }
+                } else {
+                    pin.zoom(scroll.value);
+                }
+                state.update_cursor(*name);
             }
         }
         _ => {}
@@ -532,7 +554,8 @@ dispatch!(wl_surface::WlSurface, u64, |state, _, event, id, _| {
         pin.invalidate();
     }
 });
-delegate_noop!(App: ignore wl_buffer::WlBuffer);
+// Base buffers keep their frame, which tells whether the frame is already attached.
+dispatch!(wl_buffer::WlBuffer, Arc<Frame>, |_, _, _, _, _| {});
 // Release is the only buffer event.
 dispatch!(wl_buffer::WlBuffer, hud::Busy, |_, _, _, busy, _| busy
     .store(false, Ordering::Relaxed));
@@ -548,11 +571,17 @@ impl App {
         let Some(seat) = self.seats.get(&name).filter(|s| s.cursor.is_some()) else {
             return;
         };
-        let (Some(id), position) = (seat.pin, seat.position) else {
+        let (Some(id), position, dragging) = (seat.pin, seat.position, seat.dragging) else {
             return;
         };
+        let zoomed = (self.pins.get(&id))
+            .is_some_and(|pin| pin.inspect && pin.zoom > pin.zoom_range().0 * (1.0 + 1e-9));
         let shape = if self.editing(id) {
             self.edit_cursor(id, position)
+        } else if zoomed && dragging {
+            Shape::Grabbing
+        } else if zoomed {
+            Shape::Grab
         } else {
             Shape::Default
         };

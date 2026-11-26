@@ -12,7 +12,7 @@ use crate::{
 use resvg::{
     tiny_skia::{
         BlendMode, Color, FillRule, FilterQuality, Paint, Path, PathBuilder, Pixmap, PixmapMut,
-        PixmapPaint, PixmapRef, Rect as SkRect, Stroke, Transform,
+        PixmapPaint, PixmapRef, Rect as SkRect, Transform,
     },
     usvg::{self, fontdb},
 };
@@ -243,11 +243,11 @@ fn crop(editor: &Editor, labels: &mut Labels, scale: f32) -> [Vec<Item>; 2] {
         button(
             labels,
             scale,
-            "Straighten",
+            "Rotate",
             Control::Scaling(false),
             !editor.scaling,
         )
-        .set(true, live.straighten != 0),
+        .set(true, live.rotate != 0),
         button(
             labels,
             scale,
@@ -258,13 +258,8 @@ fn crop(editor: &Editor, labels: &mut Labels, scale: f32) -> [Vec<Item>; 2] {
         .set(true, live.resize.is_some()),
     ];
     tools.extend(
-        [
-            ("↺ 90°", Control::Rotate(false)),
-            ("↻ 90°", Control::Rotate(true)),
-            ("Flip H", Control::FlipH),
-            ("Flip V", Control::FlipV),
-        ]
-        .map(|(label, control)| button(labels, scale, label, control, false)),
+        [("Flip H", Control::FlipH), ("Flip V", Control::FlipV)]
+            .map(|(label, control)| button(labels, scale, label, control, false)),
     );
     let slider = if editor.scaling {
         let percent = editor.percent();
@@ -281,19 +276,16 @@ fn crop(editor: &Editor, labels: &mut Labels, scale: f32) -> [Vec<Item>; 2] {
             ),
         ]
     } else {
-        let angle = live.straighten;
-        let width = labels.width("-45.0°", scale) + INSET;
-        let fraction = (f32::from(angle) + 450.0) / 900.0;
+        let angle = live.rotate;
+        let width = labels.width("-180.0°", scale) + INSET;
+        let fraction = (f32::from(angle) + 1800.0) / 3600.0;
         let degrees = match angle {
             0 => "0°".into(),
+            _ if angle % 10 == 0 => format!("{:+}°", angle / 10),
             _ => format!("{:+.1}°", f32::from(angle) / 10.0),
         };
         vec![
-            bar(
-                Some(Control::Straighten),
-                SCRUBBER,
-                Look::Scrubber(fraction),
-            ),
+            bar(Some(Control::Rotate), SCRUBBER, Look::Scrubber(fraction)),
             text(labels, scale, degrees, Some(width)),
         ]
     };
@@ -669,50 +661,69 @@ fn draw_crop(canvas: &mut PixmapMut, content: Rect, crop: Rect, scale: f32) {
     for band in bands {
         square(canvas, band, &dim, scale);
     }
-    for third in [1.0, 2.0] {
-        let grid = color(255, 80);
-        square(canvas, (x + w * third / 3.0, y, 1.0, h), &grid, scale);
-        square(canvas, (x, y + h * third / 3.0, w, 1.0), &grid, scale);
-    }
-    if let Some(path) = sk_rect(crop, scale).map(PathBuilder::from_rect) {
-        let stroke = Stroke {
-            width: scale,
-            ..Default::default()
-        };
-        canvas.stroke_path(
-            &path,
-            &color(255, 230),
-            &stroke,
-            Transform::identity(),
-            None,
-        );
-    }
+    let grid = [1.0, 2.0].map(|third| {
+        [
+            (x + w * third / 3.0, y, 1.0, h),
+            (x, y + h * third / 3.0, w, 1.0),
+        ]
+    });
+    let grid = grid.as_flattened();
+    let border = [
+        (x, y, w, 1.0),
+        (x, y + h - 1.0, w, 1.0),
+        (x, y, 1.0, h),
+        (x + w - 1.0, y, 1.0, h),
+    ];
     let (thick, arm) = (3.0, (w / 2.0).min(h / 2.0).min(18.0));
     let between = |x0: f32, x1: f32, y0: f32, y1: f32| {
         (x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs())
     };
-    let white = color(255, 255);
+    let mut handles = Vec::with_capacity(12);
     for (fx, fy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
         // Brackets stay inside the frame, which can touch the window edges.
         let (cx, cy) = (x + w * fx, y + h * fy);
         let (ix, iy) = (1.0 - 2.0 * fx, 1.0 - 2.0 * fy);
-        let along = between(cx, cx + ix * arm, cy, cy + iy * thick);
-        let down = between(cx, cx + ix * thick, cy, cy + iy * arm);
-        square(canvas, along, &white, scale);
-        square(canvas, down, &white, scale);
+        handles.push(between(cx, cx + ix * arm, cy, cy + iy * thick));
+        handles.push(between(cx, cx + ix * thick, cy, cy + iy * arm));
     }
     // Edge bars shrink to keep a gap from the brackets and vanish on tiny boxes.
     let bar = |side: f32| (side - 2.0 * arm - 2.0 * 6.0).min(22.0);
     let (across, upright) = (bar(w), bar(h));
     if across >= 6.0 {
         let left = x + (w - across) / 2.0;
-        square(canvas, (left, y, across, thick), &white, scale);
-        square(canvas, (left, y + h - thick, across, thick), &white, scale);
+        handles.push((left, y, across, thick));
+        handles.push((left, y + h - thick, across, thick));
     }
     if upright >= 6.0 {
         let top = y + (h - upright) / 2.0;
-        square(canvas, (x, top, thick, upright), &white, scale);
-        square(canvas, (x + w - thick, top, thick, upright), &white, scale);
+        handles.push((x, top, thick, upright));
+        handles.push((x + w - thick, top, thick, upright));
+    }
+    // Dark halos keep the white lines readable on bright photos.
+    halo(canvas, grid, &color(0, 90), scale);
+    halo(canvas, border.iter().chain(&handles), &color(0, 180), scale);
+    for (rects, alpha) in [(grid, 80), (&border[..], 230), (&handles[..], 255)] {
+        for &rect in rects {
+            square(canvas, rect, &color(255, alpha), scale);
+        }
+    }
+}
+
+/// Fills `rects` grown by a logical pixel, painting overlaps once.
+fn halo<'a>(
+    canvas: &mut PixmapMut,
+    rects: impl IntoIterator<Item = &'a Rect>,
+    paint: &Paint,
+    scale: f32,
+) {
+    let mut path = PathBuilder::new();
+    for &(x, y, w, h) in rects {
+        if let Some(rect) = sk_rect((x - 1.0, y - 1.0, w + 2.0, h + 2.0), scale) {
+            path.push_rect(rect);
+        }
+    }
+    if let Some(path) = path.finish() {
+        canvas.fill_path(&path, paint, FillRule::Winding, Transform::identity(), None);
     }
 }
 
@@ -734,8 +745,9 @@ struct Slot {
     buffer: wl_buffer::WlBuffer,
     busy: Busy,
 }
-/// Buffer size, content area and edit mode a backdrop was drawn for.
-type Key = ((i32, i32), (i32, i32, i32, i32), bool);
+/// Buffer size, content area, edit mode and the part of the frame shown that a backdrop was
+/// drawn for.
+type Key = ((i32, i32), (i32, i32, i32, i32), bool, Option<[f64; 4]>);
 /// Overlay buffers reused across redraws and the scaled frame they start from.
 #[derive(Default)]
 pub(super) struct Cache {
@@ -755,8 +767,9 @@ impl Drop for Cache {
     }
 }
 
-/// Draws `base` into the content area of a buffer, over the editor background in edit mode.
-fn backdrop(base: &Frame, ((bw, bh), content, editing): Key) -> Result<Pixmap> {
+/// Draws `base`, or the part of it being inspected, into the content area of a buffer, over
+/// the editor background in edit mode.
+fn backdrop(base: &Frame, ((bw, bh), content, editing, shown): Key) -> Result<Pixmap> {
     let mut canvas = Pixmap::new(bw as u32, bh as u32).ok_or("invalid HUD size")?;
     if editing {
         canvas.fill(Color::from_rgba8(22, 22, 22, 255));
@@ -765,7 +778,7 @@ fn backdrop(base: &Frame, ((bw, bh), content, editing): Key) -> Result<Pixmap> {
     let map = base.map()?;
     let source = PixmapRef::from_bytes(&map, base.width as u32, base.height as u32)
         .ok_or("invalid frame size")?;
-    let exact = (base.width, base.height) == (pw, ph);
+    let exact = shown.is_none() && (base.width, base.height) == (pw, ph);
     let paint = PixmapPaint {
         blend_mode: BlendMode::Source,
         quality: if exact {
@@ -775,13 +788,16 @@ fn backdrop(base: &Frame, ((bw, bh), content, editing): Key) -> Result<Pixmap> {
         },
         ..Default::default()
     };
+    let [sx, sy, sw, sh] =
+        shown.unwrap_or([0.0, 0.0, f64::from(base.width), f64::from(base.height)]);
+    let (fx, fy) = (f64::from(pw) / sw, f64::from(ph) / sh);
     let transform = Transform::from_row(
-        pw as f32 / base.width as f32,
+        fx as f32,
         0.0,
         0.0,
-        ph as f32 / base.height as f32,
-        px as f32,
-        py as f32,
+        fy as f32,
+        (f64::from(px) - sx * fx) as f32,
+        (f64::from(py) - sy * fy) as f32,
     );
     canvas.draw_pixmap(0, 0, source, &paint, transform, None);
     Ok(canvas)
@@ -800,7 +816,7 @@ pub(super) fn compose(
     let scale = pin.scale as f32;
     let size @ (bw, bh) = (pin.size.0 * pin.scale, pin.size.1 * pin.scale);
     let editor = pin.editor.as_deref().filter(|e| e.active);
-    let key = (size, pin.content_px(), editor.is_some());
+    let key = (size, pin.content_px(), editor.is_some(), pin.source_rect());
     if (cache.slots.first()).is_some_and(|s| (s.pixels.width, s.pixels.height) != size) {
         cache.clear_slots();
     }

@@ -70,6 +70,7 @@ pub(super) enum Output {
     Loaded(Arc<Source>, Option<(View, Arc<Frame>)>),
     Rendered {
         frame: Arc<Frame>,
+        view: View,
         delay: Option<Duration>,
         stepped: bool,
     },
@@ -407,6 +408,7 @@ impl Worker {
                                 let frame = source.render(*view, current, swap, &|| !job.live())?;
                                 Ok(Some(Output::Rendered {
                                     frame,
+                                    view: *view,
                                     delay,
                                     stepped,
                                 }))

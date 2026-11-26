@@ -35,12 +35,12 @@ pub(super) enum Tool {
 pub(super) enum Control {
     Tab(Tool),
     /// A quarter turn, clockwise when set.
-    Rotate(bool),
+    Turn(bool),
     FlipH,
     FlipV,
-    /// Selects the scale slider of the crop tab when set, or the straighten slider.
+    /// Selects the scale slider of the crop tab when set, or the rotation slider.
     Scaling(bool),
-    Straighten,
+    Rotate,
     /// The output size slider of the crop tab.
     Scale,
     /// Selects the tone adjustment the slider changes.
@@ -204,7 +204,7 @@ pub(super) struct Editor {
     back: Tool,
     /// The tone adjustment the slider changes.
     pub(super) tone: usize,
-    /// Whether the crop tab slider scales rather than straightens.
+    /// Whether the crop tab slider scales rather than rotates.
     pub(super) scaling: bool,
     /// The slider last pressed and when, to reset it on a double click.
     clicked: Option<(Control, Instant)>,
@@ -244,6 +244,18 @@ fn scale_percent(fraction: f32) -> f64 {
         _ if (f - 0.5).abs() < 0.02 => 100.0,
         _ if f < 0.5 => 10.0 + f * 180.0,
         _ => f * 200.0,
+    }
+}
+/// The rotation at slider `fraction`, from -180° through 0° at the center to 180°.
+fn rotation(fraction: f32) -> i16 {
+    let value = (fraction - 0.5) * 3600.0;
+    // A catch narrower than a degree at each quarter turn keeps fine horizon adjustments
+    // reachable.
+    let quarter = (value / 900.0).round() * 900.0;
+    if (value - quarter).abs() < 9.0 {
+        quarter as i16
+    } else {
+        value.round() as i16
     }
 }
 /// The slider fraction showing scale `percent`.
@@ -572,7 +584,7 @@ impl Pin {
         match control {
             Control::Tab(Tool::Crop) if editor.cropping() => self.end_crop(true),
             Control::Tab(tab) => self.set_tab(tab),
-            Control::Rotate(clockwise) => self.change(|s, size| s.rotate(size, clockwise)),
+            Control::Turn(clockwise) => self.change(|s, size| s.turn(size, clockwise)),
             Control::FlipH => self.change(|s, size| s.flip(size, true)),
             Control::FlipV => self.change(|s, size| s.flip(size, false)),
             Control::Param(index) => editor.tone = index,
@@ -587,7 +599,7 @@ impl Pin {
             Control::Lossy(lossy) => editor.export.lossy = lossy,
             Control::Keep => editor.export.keep = !editor.export.keep,
             Control::Tone
-            | Control::Straighten
+            | Control::Rotate
             | Control::Scale
             | Control::Quality
             | Control::Cutout
@@ -606,8 +618,9 @@ impl Pin {
             return;
         };
         let fraction = ((pointer - x - 6.0) / (w - 12.0)).clamp(0.0, 1.0);
-        if pending && control == Control::Straighten && editor.cropping() {
+        if pending && control == Control::Rotate && editor.cropping() {
             editor.commit_crop();
+            editor.drag = Some(Drag::Slider(control, rect, pending));
         }
         let current = editor.history.current;
         let state = match control {
@@ -616,14 +629,11 @@ impl Pin {
                 *tone(&mut state, editor.tone) = (fraction * 200.0 - 100.0).round() as i8;
                 state
             }
-            // Narrow center snap keeps fine horizon adjustments accessible.
-            Control::Straighten => EditState {
-                straighten: match fraction - 0.5 {
-                    offset if offset.abs() < 0.005 => 0,
-                    offset => (offset * 900.0).round() as i16,
-                },
-                ..current
-            },
+            Control::Rotate => {
+                let mut state = current;
+                state.set_rotate(editor.size, rotation(fraction));
+                state
+            }
             // The resize records the crop box it is relative to. The crop preview shows
             // neither, so it needs no new render.
             Control::Scale => {
@@ -648,7 +658,12 @@ impl Pin {
                 editor.drag = Some(Drag::Slider(control, rect, false));
             }
             editor.history.current = state;
-            if matches!(control, Control::Tone | Control::Straighten) {
+            // Crossing a quarter turn swaps the frame, which carries the crop box along. The
+            // window refits once the drag ends, so the slider stays under the pointer.
+            if state.turns() != current.turns() && editor.cropping() {
+                editor.load_crop();
+            }
+            if matches!(control, Control::Tone | Control::Rotate) {
                 self.invalidate();
             }
         }
@@ -1062,7 +1077,7 @@ impl App {
         );
         let control = match key {
             keysyms::KEY_c | keysyms::KEY_z => Control::Tab(Tool::Crop),
-            keysyms::KEY_r => Control::Rotate(!shift),
+            keysyms::KEY_r => Control::Turn(!shift),
             keysyms::KEY_h => Control::FlipH,
             keysyms::KEY_v => Control::FlipV,
             keysyms::KEY_t => Control::Tab(Tool::Adjust),
@@ -1120,7 +1135,7 @@ impl App {
         let pin = self.pins.get_mut(&id).unwrap();
         match hit {
             hud::Hit::Control(
-                control @ (Control::Tone | Control::Straighten | Control::Scale | Control::Quality),
+                control @ (Control::Tone | Control::Rotate | Control::Scale | Control::Quality),
                 rect,
             ) => {
                 let editor = pin.editor.as_deref_mut().unwrap();
@@ -1135,7 +1150,7 @@ impl App {
                     let index = editor.tone;
                     match control {
                         Control::Tone => pin.change(|s, _| *tone(s, index) = 0),
-                        Control::Straighten => pin.change(|s, _| s.straighten = 0),
+                        Control::Rotate => pin.change(|s, size| s.set_rotate(size, 0)),
                         _ => pin.change(|s, _| s.resize = None),
                     }
                 } else {
@@ -1192,11 +1207,18 @@ impl App {
         }
     }
     pub(super) fn edit_release(&mut self, id: u64) {
-        let Some(editor) = self.pins.get_mut(&id).and_then(|p| p.editor.as_deref_mut()) else {
+        let Some(pin) = self.pins.get_mut(&id) else {
             return;
         };
+        let Some(editor) = pin.editor.as_deref_mut() else {
+            return;
+        };
+        let rotated = matches!(editor.drag, Some(Drag::Slider(Control::Rotate, _, false)));
         editor.drag = None;
-        self.pins.get_mut(&id).unwrap().redraw = true;
+        if rotated {
+            pin.fit_window();
+        }
+        pin.redraw = true;
     }
     pub(super) fn edit_leave(&mut self, id: u64) {
         if let Some(pin) = self.pins.get_mut(&id)
@@ -1219,7 +1241,7 @@ impl App {
             Some(Drag::Crop(handle, ..)) => (handle, true),
             None => match hud::hit(&widgets, point) {
                 hud::Hit::Control(
-                    Control::Tone | Control::Straighten | Control::Scale | Control::Quality,
+                    Control::Tone | Control::Rotate | Control::Scale | Control::Quality,
                     _,
                 ) => return Shape::EwResize,
                 hud::Hit::Control(..) => return Shape::Pointer,
@@ -1271,6 +1293,7 @@ impl App {
             Ok(frame) => {
                 let (_, _, w, h) = pin.content_px();
                 if (frame.width, frame.height) == (w, h) || pin.base.is_none() {
+                    pin.shown = None;
                     self.present(id, frame, None, false, qh);
                 }
             }
