@@ -2,7 +2,7 @@
 use super::{App, Pin, Work, hud, worker::Worker};
 use crate::{
     cutout,
-    document::{Source, fit_zoom},
+    document::{Source, fit_in, scaled},
     edit::{EditState, History, Rect},
     encode::{
         self, CompressOptions, ConvertOptions, Format, Raster,
@@ -107,9 +107,84 @@ enum Drag {
     /// The grabbed edges, or `None` for a new box, with the image point and box at the press
     /// and the smallest box size.
     Crop(Option<(i8, i8)>, (f64, f64), [f64; 4], (f64, f64)),
+    /// A stretch from the grabbed edges with the pointer, edits and window rectangle
+    /// `[left, top, right, bottom]` of the image at the press, and the rectangle shown now.
+    Scale {
+        handle: (i8, i8),
+        from: (f64, f64),
+        start: EditState,
+        rect: [f64; 4],
+        /// Window pixels per output pixel along each axis.
+        per: (f64, f64),
+        /// Whether history still needs the pre-drag state.
+        pending: bool,
+        shown: [f64; 4],
+    },
 }
 /// The smallest crop box side in logical pixels.
 const MIN_CROP: f64 = 16.0;
+
+/// How the crop view shows the frame that crop boxes refer to, with the whole rotated image
+/// around it.
+#[derive(Clone, Copy)]
+pub(super) struct Stage {
+    /// Window pixels per frame pixel along each axis.
+    scale: (f64, f64),
+    /// The window position of the frame origin.
+    offset: (f64, f64),
+    frame: (f64, f64),
+}
+impl Stage {
+    fn rect(&self, [x0, y0, x1, y1]: [f64; 4]) -> hud::Rect {
+        let (l, t) = (
+            self.offset.0 + x0 * self.scale.0,
+            self.offset.1 + y0 * self.scale.1,
+        );
+        let (r, b) = (
+            self.offset.0 + x1 * self.scale.0,
+            self.offset.1 + y1 * self.scale.1,
+        );
+        (l as f32, t as f32, (r - l) as f32, (b - t) as f32)
+    }
+    fn whole(&self) -> hud::Rect {
+        self.rect([0.0, 0.0, self.frame.0, self.frame.1])
+    }
+    /// The frame point under window point `(x, y)`, clamped to the frame.
+    fn point(&self, (x, y): (f64, f64)) -> (f64, f64) {
+        (
+            ((x - self.offset.0) / self.scale.0).clamp(0.0, self.frame.0),
+            ((y - self.offset.1) / self.scale.1).clamp(0.0, self.frame.1),
+        )
+    }
+    /// The smallest crop box in frame pixels.
+    fn min(&self) -> (f64, f64) {
+        (
+            (MIN_CROP / self.scale.0).clamp(1.0, self.frame.0),
+            (MIN_CROP / self.scale.1).clamp(1.0, self.frame.1),
+        )
+    }
+}
+
+/// The mirrors that turn the result of `from` into that of `to`, ignoring resizes and tone.
+fn mirror(from: EditState, to: EditState, size: (u32, u32)) -> Option<(bool, bool)> {
+    let plain = |s: EditState| EditState {
+        resize: None,
+        ..s.geometry()
+    };
+    let (from, to) = (plain(from), plain(to));
+    [(false, false), (true, false), (false, true), (true, true)]
+        .into_iter()
+        .find(|&(h, v)| {
+            let mut state = from;
+            if h {
+                state.flip(size, true);
+            }
+            if v {
+                state.flip(size, false);
+            }
+            state == to
+        })
+}
 
 /// The encoded source and its full-resolution pixels, loaded once by the first task needing them.
 pub(super) struct Doc {
@@ -204,7 +279,7 @@ pub(super) struct Editor {
     back: Tool,
     /// The tone adjustment the slider changes.
     pub(super) tone: usize,
-    /// Whether the crop tab slider scales rather than rotates.
+    /// Whether the crop tab stretches the image rather than cropping and rotating it.
     pub(super) scaling: bool,
     /// The slider last pressed and when, to reset it on a double click.
     clicked: Option<(Control, Instant)>,
@@ -216,6 +291,10 @@ pub(super) struct Editor {
     estimate: Option<(Key, Result<Estimate, String>)>,
     estimating: bool,
     previewing: bool,
+    /// The edits and size of the latest preview requested.
+    requested: Option<(EditState, (u32, u32))>,
+    /// The edits the base frame shows.
+    based: Option<EditState>,
     /// The last geometry preview, reused while only tone changes.
     cache: Arc<Mutex<Option<Cached>>>,
     /// Zoom, size, inspection and center to restore when leaving without edits.
@@ -230,7 +309,7 @@ pub(super) struct Editor {
     seen: u32,
 }
 /// The resize of `state` to `percent` of its cropped size.
-fn scaled(state: &EditState, size: (u32, u32), percent: f64) -> Option<(u32, u32)> {
+fn percent_size(state: &EditState, size: (u32, u32), percent: f64) -> Option<(u32, u32)> {
     let (w, h) = state.cropped(size);
     let side = |n: u32| ((f64::from(n) * percent / 100.0).round() as u32).max(1);
     let resize = (side(w), side(h));
@@ -390,95 +469,200 @@ impl Pin {
     pub(super) fn cutting(&self) -> bool {
         self.editor.as_ref().is_some_and(|e| e.cutting.is_some())
     }
-    /// Logical height of the dock below the image.
-    fn dock(&self) -> i32 {
-        if self.editing() { hud::DOCK } else { 0 }
+    /// The dock below the image as its left edge, top and width in window coordinates.
+    pub(super) fn dock_rect(&self) -> (i32, i32, i32) {
+        let min = (self.editor.as_deref()).map_or(0, |e| e.min.min(self.bounds.0));
+        let width = self.size.0.max(min);
+        ((self.size.0 - width) / 2, self.size.1, width)
     }
     /// Size of what the pin shows, after edits.
     pub(super) fn content(&self) -> (u32, u32) {
         match self.editor.as_deref() {
-            Some(e) if e.cropping() => e.history.current.oriented(self.source.size),
             Some(e) => e.history.current.output(self.source.size),
             None => self.source.size,
         }
     }
-    /// Buffer pixels the content fills, centered above the dock in edit mode.
-    pub(super) fn content_px(&self) -> (i32, i32, i32, i32) {
-        let (bw, bh) = (
-            self.size.0 * self.scale,
-            (self.size.1 - self.dock()).max(1) * self.scale,
-        );
-        if self.editor.is_none() {
-            return (0, 0, bw, bh);
-        }
-        let (cw, ch) = self.content();
-        let fit = (f64::from(bw) / f64::from(cw)).min(f64::from(bh) / f64::from(ch));
-        let w = ((f64::from(cw) * fit).round() as i32).clamp(1, bw);
-        let h = ((f64::from(ch) * fit).round() as i32).clamp(1, bh);
+    fn buffer_size(&self) -> (i32, i32) {
+        (self.size.0 * self.scale, self.size.1 * self.scale)
+    }
+    /// Buffer pixels an image of `size` fills at `zoom`, centered in the window.
+    fn centered(&self, size: (u32, u32), zoom: f64) -> (i32, i32, i32, i32) {
+        let (bw, bh) = self.buffer_size();
+        let (w, h) = scaled(size, zoom);
         ((bw - w) / 2, (bh - h) / 2, w, h)
     }
-    pub(super) fn content_rect(&self) -> hud::Rect {
-        let (x, y, w, h) = self.content_px();
+    /// Buffer pixels the content fills, centered in the window with an editor.
+    fn content_px(&self) -> (i32, i32, i32, i32) {
+        let buffer = self.buffer_size();
+        if self.editor.is_none() {
+            return (0, 0, buffer.0, buffer.1);
+        }
+        let content = self.content();
+        self.centered(content, fit_in(content, buffer, 1.0))
+    }
+    /// The crop view, which shows the whole rotated image around the frame.
+    pub(super) fn stage(&self) -> Option<Stage> {
+        let editor = self
+            .editor
+            .as_deref()
+            .filter(|e| e.cropping() && !e.scaling)?;
+        let (state, size) = (editor.history.current, editor.size);
+        let frame @ (fw, fh) = editor.image_size();
+        let px = f64::from(self.scale);
+        let (scale, offset) = if state.straighten() == 0 {
+            // Quarter turns show the base pixel for pixel.
+            let oriented = state.oriented(size);
+            let (x, y, w, h) = self.centered(oriented, fit_in(oriented, self.buffer_size(), 1.0));
+            (
+                (f64::from(w) / fw / px, f64::from(h) / fh / px),
+                (f64::from(x) / px, f64::from(y) / px),
+            )
+        } else {
+            let m = state.frame_map(size);
+            let (sw, sh) = (f64::from(size.0), f64::from(size.1));
+            let (x0, y0, x1, y1) = [(0.0, 0.0), (sw, 0.0), (0.0, sh), (sw, sh)]
+                .into_iter()
+                .map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]))
+                .fold(
+                    (f64::MAX, f64::MAX, f64::MIN, f64::MIN),
+                    |(x0, y0, x1, y1), (x, y)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+                );
+            let (ww, wh) = (f64::from(self.size.0), f64::from(self.size.1));
+            let s = (ww / (x1 - x0)).min(wh / (y1 - y0));
+            (
+                (s, s),
+                ((ww - s * (x0 + x1)) / 2.0, (wh - s * (y0 + y1)) / 2.0),
+            )
+        };
+        Some(Stage {
+            scale,
+            offset,
+            frame,
+        })
+    }
+    /// The edits and buffer size of the preview the editor shows.
+    fn preview_spec(&self, editor: &Editor) -> (EditState, (u32, u32)) {
+        let (state, size) = (editor.history.current, editor.size);
+        let buffer = self.buffer_size();
+        let fitted = |size: (u32, u32), zoom: f64| {
+            let (w, h) = scaled(size, zoom);
+            (w as u32, h as u32)
+        };
+        if editor.cropping() && editor.scaling {
+            let cropped = state.cropped(size);
+            return (
+                EditState {
+                    resize: None,
+                    ..state
+                },
+                fitted(cropped, fit_in(cropped, buffer, 1.0)),
+            );
+        }
+        if !editor.cropping() {
+            let (_, _, w, h) = self.content_px();
+            return (state, (w as u32, h as u32));
+        }
+        // The crop view rotates the source while composing, which keeps dragging the rotation
+        // free of renders.
+        let source = EditState {
+            cutout: state.cutout,
+            brightness: state.brightness,
+            contrast: state.contrast,
+            saturation: state.saturation,
+            ..EditState::default()
+        };
+        let oriented = state.oriented(size);
+        let fit = if state.straighten() != 0 {
+            let turned = (size.1, size.0);
+            fit_in(size, buffer, 1.0).max(fit_in(turned, buffer, 1.0))
+        } else if oriented == size {
+            fit_in(size, buffer, 1.0)
+        } else {
+            // Sides of the quarter turned image round the same way as in the stage.
+            let (w, h) = fitted(oriented, fit_in(oriented, buffer, 1.0));
+            return (source, (h, w));
+        };
+        (source, fitted(size, fit))
+    }
+    /// Buffer pixels the image fills while the crop tab stretches it.
+    fn scale_px(&self) -> Option<(i32, i32, i32, i32)> {
+        let editor = self
+            .editor
+            .as_deref()
+            .filter(|e| e.cropping() && e.scaling)?;
+        if let Some(Drag::Scale { shown, .. }) = editor.drag {
+            let [l, t, r, b] = shown.map(|v| (v * f64::from(self.scale)).round() as i32);
+            return Some((l, t, (r - l).max(1), (b - t).max(1)));
+        }
+        let state = editor.history.current;
+        let (cropped, output) = (state.cropped(editor.size), state.output(editor.size));
+        let buffer = self.buffer_size();
+        // Shrinking shows against the unscaled size, while growing keeps the image in view.
+        let zoom = fit_in(cropped, buffer, 1.0).min(fit_in(output, buffer, 1.0));
+        Some(self.centered(output, zoom))
+    }
+    /// The stretched image in window coordinates while the crop tab scales it.
+    pub(super) fn scale_rect(&self) -> Option<hud::Rect> {
+        let (x, y, w, h) = self.scale_px()?;
         let scale = self.scale as f32;
-        (
+        Some((
             x as f32 / scale,
             y as f32 / scale,
             w as f32 / scale,
             h as f32 / scale,
-        )
+        ))
+    }
+    /// Where base pixels of `size` land in the buffer, as `[a, b, c, d, e, f]` mapping
+    /// `(x, y)` to `(a x + c y + e, b x + d y + f)`. An editor waiting for a preview of the
+    /// current edits returns `None` to keep the last image in place.
+    pub(super) fn placement(&self, size: (i32, i32)) -> Option<[f64; 6]> {
+        let (w, h) = (f64::from(size.0), f64::from(size.1));
+        let Some(editor) = self.editor.as_deref() else {
+            let [sx, sy, sw, sh] = self.source_rect().unwrap_or([0.0, 0.0, w, h]);
+            let (bw, bh) = self.buffer_size();
+            let (fx, fy) = (f64::from(bw) / sw, f64::from(bh) / sh);
+            return Some([fx, 0.0, 0.0, fy, -sx * fx, -sy * fy]);
+        };
+        let (based, target) = (editor.based?, self.preview_spec(editor).0);
+        if let Some(stage) = self.stage() {
+            if based.geometry() != target.geometry() {
+                return None;
+            }
+            let m = editor.history.current.frame_map(editor.size);
+            let (gx, gy) = (f64::from(editor.size.0) / w, f64::from(editor.size.1) / h);
+            let px = f64::from(self.scale);
+            let (sx, sy) = (stage.scale.0 * px, stage.scale.1 * px);
+            return Some([
+                sx * m[0] * gx,
+                sy * m[1] * gx,
+                sx * m[2] * gy,
+                sy * m[3] * gy,
+                sx * m[4] + stage.offset.0 * px,
+                sy * m[5] + stage.offset.1 * px,
+            ]);
+        }
+        // Flips show at once by mirroring the last preview.
+        let (mh, mv) = mirror(based, target, editor.size)?;
+        let (x, y, rw, rh) = self.scale_px().unwrap_or_else(|| self.content_px());
+        let (x, y, rw, rh) = (f64::from(x), f64::from(y), f64::from(rw), f64::from(rh));
+        let (a, e) = if mh { (-rw / w, x + rw) } else { (rw / w, x) };
+        let (d, f) = if mv { (-rh / h, y + rh) } else { (rh / h, y) };
+        Some([a, 0.0, 0.0, d, e, f])
     }
     /// The crop box in window coordinates while cropping.
     pub(super) fn crop_rect(&self) -> Option<hud::Rect> {
-        let editor = self.editor.as_deref().filter(|e| e.cropping())?;
-        let (x, y, w, h) = self.content_rect();
-        let (iw, ih) = editor.image_size();
-        let [x0, y0, x1, y1] = editor.crop.map(|v| v as f32);
-        let (sx, sy) = (w / iw as f32, h / ih as f32);
-        Some((x + x0 * sx, y + y0 * sy, (x1 - x0) * sx, (y1 - y0) * sy))
+        Some(self.stage()?.rect(self.editor.as_deref()?.crop))
     }
-    /// Maps a window point to pixels of the rotated image, clamped to it.
-    fn image_point(&self, (px, py): (f64, f64)) -> (f64, f64) {
-        let (x, y, w, h) = self.content_rect();
-        let (iw, ih) = self
-            .editor
-            .as_deref()
-            .map_or((1.0, 1.0), Editor::image_size);
-        (
-            ((px - f64::from(x)) * iw / f64::from(w)).clamp(0.0, iw),
-            ((py - f64::from(y)) * ih / f64::from(h)).clamp(0.0, ih),
-        )
-    }
-    /// The smallest crop box in pixels of the rotated image.
-    fn crop_min(&self) -> (f64, f64) {
-        let (_, _, w, h) = self.content_rect();
-        let (iw, ih) = self
-            .editor
-            .as_deref()
-            .map_or((1.0, 1.0), Editor::image_size);
-        let side = |image: f64, shown: f32| (MIN_CROP * image / f64::from(shown)).clamp(1.0, image);
-        (side(iw, w), side(ih, h))
-    }
-    /// Sizes the window to fit the content, with the dock below it in edit mode.
-    pub(super) fn fit_window(&mut self) {
-        let dock = self.dock();
-        self.zoom = fit_zoom(
-            self.content(),
-            (self.bounds.0, (self.bounds.1 - dock).max(1)),
-        );
+    /// Shrinks the window around the edited content as edit mode showed it.
+    fn fit_window(&mut self) {
+        self.zoom = self.fit_in(self.size, 1.0);
         self.size_to_zoom();
         self.inspect = false;
-        if let Some(editor) = self.editor.as_deref().filter(|e| e.active) {
-            self.size.0 = self.size.0.max(editor.min.min(self.bounds.0));
-        }
-        self.size.1 += dock;
         self.resized();
     }
     fn resized(&mut self) {
         self.constraints();
-        if self.buffer.is_some() {
-            self.viewport.set_destination(self.size.0, self.size.1);
-            self.redraw = true;
-        }
+        self.redraw |= self.buffer.is_some();
         self.invalidate();
     }
     /// Leaves edit mode, applying an open crop box and dropping the editor when nothing
@@ -513,8 +697,7 @@ impl Pin {
         let Some(editor) = self.editor.as_deref_mut().filter(|e| e.tool != next) else {
             return;
         };
-        let cropping = editor.cropping();
-        if cropping {
+        if editor.cropping() {
             editor.commit_crop();
         } else {
             editor.back = editor.tool;
@@ -525,9 +708,6 @@ impl Pin {
         }
         editor.confirm = false;
         editor.tool = next;
-        if cropping || next == Tool::Crop {
-            self.fit_window();
-        }
         self.redraw = true;
     }
     /// Leaves the crop tab for the previous one, applying the box when `commit` is set.
@@ -549,7 +729,7 @@ impl Pin {
         };
         editor.drag = None;
         let (size, cropping, rect) = (editor.size, editor.cropping(), editor.crop_box());
-        let changed = editor.history.change(|s| {
+        editor.history.change(|s| {
             if cropping {
                 s.set_crop(size, Some(rect));
             }
@@ -558,9 +738,6 @@ impl Pin {
         if cropping {
             editor.load_crop();
         }
-        if changed {
-            self.fit_window();
-        }
         self.redraw = true;
     }
     fn history(&mut self, step: fn(&mut History) -> bool) {
@@ -568,12 +745,9 @@ impl Pin {
             return;
         };
         editor.drag = None;
-        let changed = step(&mut editor.history);
+        step(&mut editor.history);
         if editor.cropping() {
             editor.load_crop();
-        }
-        if changed {
-            self.fit_window();
         }
         self.redraw = true;
     }
@@ -588,7 +762,13 @@ impl Pin {
             Control::FlipH => self.change(|s, size| s.flip(size, true)),
             Control::FlipV => self.change(|s, size| s.flip(size, false)),
             Control::Param(index) => editor.tone = index,
-            Control::Scaling(scaling) => editor.scaling = scaling,
+            // Stretching keeps the crop box, so it is recorded first.
+            Control::Scaling(scaling) => {
+                if scaling {
+                    editor.commit_crop();
+                }
+                editor.scaling = scaling;
+            }
             Control::Cancel => editor.confirm = false,
             Control::Reset => {
                 (editor.cutting, editor.confirm) = (None, false);
@@ -607,6 +787,128 @@ impl Pin {
             | Control::Save
             | Control::Overwrite => {}
         }
+        self.redraw = true;
+    }
+    /// Starts dragging a crop or stretch handle at window `position`, returning whether the
+    /// image took the press.
+    fn grab(&mut self, position: (f64, f64)) -> bool {
+        let point = (position.0 as f32, position.1 as f32);
+        if let Some(rect @ (x, y, w, h)) = self.scale_rect() {
+            let Some(handle) = hud::crop_handle(rect, point).filter(|&h| h != (0, 0)) else {
+                return false;
+            };
+            let editor = self.editor.as_deref_mut().unwrap();
+            let start = editor.history.current;
+            let (ow, oh) = start.output(editor.size);
+            let rect = [x, y, x + w, y + h].map(f64::from);
+            editor.drag = Some(Drag::Scale {
+                handle,
+                from: position,
+                start,
+                rect,
+                per: (f64::from(w) / f64::from(ow), f64::from(h) / f64::from(oh)),
+                pending: true,
+                shown: rect,
+            });
+            self.redraw = true;
+            return true;
+        }
+        let (Some(stage), Some(crop)) = (self.stage(), self.crop_rect()) else {
+            return false;
+        };
+        let handle = hud::crop_handle(crop, point);
+        if handle.is_none() && !hud::contains(stage.whole(), point) {
+            return false;
+        }
+        let editor = self.editor.as_deref_mut().unwrap();
+        editor.drag = Some(Drag::Crop(
+            handle,
+            stage.point(position),
+            editor.crop,
+            stage.min(),
+        ));
+        self.redraw = true;
+        true
+    }
+    /// Stretches the image toward window `position`, flipping it where the grabbed edge
+    /// crosses the opposite one.
+    fn stretch(&mut self, (px, py): (f64, f64)) {
+        let Some(editor) = self.editor.as_deref_mut() else {
+            return;
+        };
+        let Some(Drag::Scale {
+            handle: (hx, hy),
+            from,
+            start,
+            rect: [x0, y0, x1, y1],
+            per,
+            pending,
+            ..
+        }) = editor.drag
+        else {
+            return;
+        };
+        let (sw, sh) = (x1 - x0, y1 - y0);
+        let mut w = sw + f64::from(hx) * (px - from.0);
+        let mut h = sh + f64::from(hy) * (py - from.1);
+        let size = editor.size;
+        let (cropped, before) = (start.cropped(size), start.output(size));
+        // Corners keep the aspect ratio of the press, clamping the shared scale factor.
+        if hx != 0 && hy != 0 {
+            let max = (f64::from(cropped.0 * 2) / f64::from(before.0))
+                .min(f64::from(cropped.1 * 2) / f64::from(before.1));
+            let factor = (w / sw).abs().max((h / sh).abs()).min(max);
+            (w, h) = (factor * sw * w.signum(), factor * sh * h.signum());
+        }
+        // Each side reaches up to twice the cropped size, the slider maximum.
+        let side = |shown: f64, per: f64, held: i8, before: u32, cropped: u32| {
+            if held == 0 {
+                before
+            } else {
+                ((shown.abs() / per).round() as u32).clamp(1, cropped * 2)
+            }
+        };
+        let resize = (
+            side(w, per.0, hx, before.0, cropped.0),
+            side(h, per.1, hy, before.1, cropped.1),
+        );
+        let mut state = start;
+        if w < 0.0 {
+            state.flip(size, true);
+        }
+        if h < 0.0 {
+            state.flip(size, false);
+        }
+        state.resize = (resize != cropped).then_some(resize);
+        // The image stays against the edges the pointer does not hold.
+        let span = |low: f64, high: f64, held: i8, signed: f64, length: f64| match held {
+            1 if signed < 0.0 => (low - length, low),
+            1 => (low, low + length),
+            -1 if signed < 0.0 => (high, high + length),
+            -1 => (high - length, high),
+            _ => (low, high),
+        };
+        let (l, r) = span(x0, x1, hx, w, f64::from(resize.0) * per.0);
+        let (t, b) = span(y0, y1, hy, h, f64::from(resize.1) * per.1);
+        let mut pending = pending;
+        if state != editor.history.current {
+            // A drag is one undo step, recorded once it changes something.
+            if pending {
+                editor.history.checkpoint();
+                pending = false;
+            }
+            editor.history.current = state;
+            editor.load_crop();
+        }
+        editor.drag = Some(Drag::Scale {
+            handle: (hx, hy),
+            from,
+            start,
+            rect: [x0, y0, x1, y1],
+            per,
+            pending,
+            shown: [l, t, r, b],
+        });
         self.redraw = true;
     }
     /// Sets the dragged slider from the pointer.
@@ -634,11 +936,10 @@ impl Pin {
                 state.set_rotate(editor.size, rotation(fraction));
                 state
             }
-            // The resize records the crop box it is relative to. The crop preview shows
-            // neither, so it needs no new render.
+            // The resize records the crop box it is relative to.
             Control::Scale => {
                 let live = editor.live();
-                let resize = scaled(&live, editor.size, scale_percent(fraction));
+                let resize = percent_size(&live, editor.size, scale_percent(fraction));
                 if resize == live.resize {
                     current
                 } else {
@@ -658,13 +959,9 @@ impl Pin {
                 editor.drag = Some(Drag::Slider(control, rect, false));
             }
             editor.history.current = state;
-            // Crossing a quarter turn swaps the frame, which carries the crop box along. The
-            // window refits once the drag ends, so the slider stays under the pointer.
+            // Crossing a quarter turn swaps the frame, which carries the crop box along.
             if state.turns() != current.turns() && editor.cropping() {
                 editor.load_crop();
-            }
-            if matches!(control, Control::Tone | Control::Rotate) {
-                self.invalidate();
             }
         }
         self.redraw = true;
@@ -726,11 +1023,15 @@ fn drag_crop(
 
 /// Starts previews and size estimates an editing pin needs.
 pub(super) fn schedule(id: u64, pin: &mut Pin, worker: &Worker, swap: bool) {
-    let (_, _, w, h) = pin.content_px();
-    let render = pin.configured && pin.work == Work::Render;
-    let Some(editor) = pin.editor.as_deref_mut() else {
+    // Previews follow the edits and window, so the pin renders nothing else.
+    if pin.work == Work::Render {
+        pin.work = Work::Idle;
+    }
+    let Some(spec) = pin.editor.as_deref().map(|e| pin.preview_spec(e)) else {
         return;
     };
+    let configured = pin.configured;
+    let editor = pin.editor.as_deref_mut().unwrap();
     // The app polls while removal runs, so the status shows in the dock or, outside edit
     // mode, in a toast that outlives each poll but not the editor.
     if let Some(progress) = editor.cutting.as_ref().map(|p| p.load(Ordering::Relaxed)) {
@@ -743,20 +1044,18 @@ pub(super) fn schedule(id: u64, pin: &mut Pin, worker: &Worker, swap: bool) {
             pin.redraw |= changed;
         }
     }
-    if render && !editor.previewing {
+    if configured && !editor.previewing && editor.requested != Some(spec) {
         let (doc, cache, serial) = (editor.doc.clone(), editor.cache.clone(), editor.serial);
-        let mut edit = editor.history.current;
-        if editor.cropping() {
-            (edit.crop, edit.resize) = (None, None);
-        }
-        let size = (w as u32, h as u32);
+        let (edit, size) = spec;
         editor.previewing = worker.spawn(move || {
             let result = preview(&doc, &cache, edit, size, swap).map_err(|e| e.to_string());
             Box::new(move |app: &mut App, qh: &QueueHandle<App>| {
-                app.previewed(id, serial, result, qh)
+                app.previewed(id, serial, edit, result, qh)
             })
         });
-        pin.work = Work::Idle;
+        if editor.previewing {
+            editor.requested = Some(spec);
+        }
     }
     if editor.active
         && editor.tool == Tool::Export
@@ -1050,6 +1349,8 @@ impl App {
                     estimate: None,
                     estimating: false,
                     previewing: false,
+                    requested: None,
+                    based: None,
                     cache: Arc::default(),
                     restore: (pin.zoom, pin.size, pin.inspect, pin.center),
                     min,
@@ -1058,9 +1359,11 @@ impl App {
                     seen: REMOVING,
                 }));
                 pin.playing = false;
+                // A render still running would replace the base meant for previews.
+                pin.invalidate();
             }
         }
-        pin.fit_window();
+        (pin.inspect, pin.motion, pin.redraw) = (false, None, true);
         pin.title();
     }
     /// Handles a key in edit mode, returning whether it was an editing key.
@@ -1115,17 +1418,18 @@ impl App {
     fn widgets(&mut self, id: u64) -> Option<Vec<hud::Widget>> {
         let pin = self.pins.get(&id)?;
         let editor = pin.editor.as_deref().filter(|e| e.active)?;
-        let window = (pin.size.0 as f32, pin.size.1 as f32);
         let toast = pin.toast.as_ref().map(|(text, _)| text.as_str());
-        Some(hud::layout(
-            editor,
-            toast,
-            &mut self.labels,
-            pin.scale as f32,
-            window,
-        ))
+        let (x, y, width) = pin.dock_rect();
+        let scale = pin.scale as f32;
+        let mut widgets = hud::layout(editor, toast, &mut self.labels, scale, width as f32);
+        // Pointer positions on the dock are relative to the image.
+        for widget in &mut widgets {
+            widget.rect.0 += x as f32;
+            widget.rect.1 += y as f32;
+        }
+        Some(widgets)
     }
-    /// Handles a left press in edit mode, returning whether the dock or crop box took it.
+    /// Handles a left press in edit mode, returning whether the dock or image took it.
     pub(super) fn edit_press(&mut self, id: u64, position: (f64, f64)) -> bool {
         let Some(widgets) = self.widgets(id) else {
             return false;
@@ -1161,22 +1465,7 @@ impl App {
             hud::Hit::Control(control, _) => self.control(id, control),
             // Empty dock space moves the window like the image does.
             hud::Hit::Panel => return false,
-            hud::Hit::None => {
-                let Some(crop) = pin.crop_rect() else {
-                    return false;
-                };
-                let handle = hud::crop_handle(crop, point);
-                let (cx, cy, cw, ch) = pin.content_rect();
-                if handle.is_none()
-                    && (point.0 < cx || point.0 > cx + cw || point.1 < cy || point.1 > cy + ch)
-                {
-                    return false;
-                }
-                let (image, min) = (pin.image_point(position), pin.crop_min());
-                let editor = pin.editor.as_deref_mut().unwrap();
-                editor.drag = Some(Drag::Crop(handle, image, editor.crop, min));
-                pin.redraw = true;
-            }
+            hud::Hit::None => return pin.grab(position),
         }
         true
     }
@@ -1186,7 +1475,7 @@ impl App {
         };
         let point = (position.0 as f32, position.1 as f32);
         let pin = self.pins.get_mut(&id).unwrap();
-        let image = pin.image_point(position);
+        let stage = pin.stage();
         let editor = pin.editor.as_deref_mut().unwrap();
         let hover = match hud::hit(&widgets, point) {
             hud::Hit::Control(control, _) => Some(control),
@@ -1200,9 +1489,13 @@ impl App {
         match editor.drag {
             Some(Drag::Slider(..)) => pin.slide(point.0),
             Some(Drag::Crop(handle, from, start, min)) => {
-                editor.crop = drag_crop(handle, from, start, image, editor.image_size(), min);
-                pin.redraw = true;
+                if let Some(stage) = stage {
+                    let to = stage.point(position);
+                    editor.crop = drag_crop(handle, from, start, to, stage.frame, min);
+                    pin.redraw = true;
+                }
             }
+            Some(Drag::Scale { .. }) => pin.stretch(position),
             None => {}
         }
     }
@@ -1213,11 +1506,7 @@ impl App {
         let Some(editor) = pin.editor.as_deref_mut() else {
             return;
         };
-        let rotated = matches!(editor.drag, Some(Drag::Slider(Control::Rotate, _, false)));
         editor.drag = None;
-        if rotated {
-            pin.fit_window();
-        }
         pin.redraw = true;
     }
     pub(super) fn edit_leave(&mut self, id: u64) {
@@ -1239,6 +1528,7 @@ impl App {
             Some(Drag::Slider(..)) => return Shape::EwResize,
             Some(Drag::Crop(None, ..)) => return Shape::Crosshair,
             Some(Drag::Crop(handle, ..)) => (handle, true),
+            Some(Drag::Scale { handle, .. }) => (Some(handle), true),
             None => match hud::hit(&widgets, point) {
                 hud::Hit::Control(
                     Control::Tone | Control::Rotate | Control::Scale | Control::Quality,
@@ -1246,9 +1536,13 @@ impl App {
                 ) => return Shape::EwResize,
                 hud::Hit::Control(..) => return Shape::Pointer,
                 hud::Hit::Panel => return Shape::Default,
-                hud::Hit::None => match pin.crop_rect() {
-                    Some(crop) => (hud::crop_handle(crop, point), false),
-                    None => return Shape::Default,
+                hud::Hit::None => match (pin.scale_rect(), pin.crop_rect()) {
+                    (Some(rect), _) => (
+                        hud::crop_handle(rect, point).filter(|&h| h != (0, 0)),
+                        false,
+                    ),
+                    (_, Some(crop)) => (hud::crop_handle(crop, point), false),
+                    _ => return Shape::Default,
                 },
             },
         };
@@ -1259,7 +1553,9 @@ impl App {
             Some((-1, 1) | (1, -1)) => Shape::NeswResize,
             Some((_, 0)) => Shape::EwResize,
             Some(_) => Shape::NsResize,
-            None if hud::contains(pin.content_rect(), point) => Shape::Crosshair,
+            None if pin.stage().is_some_and(|s| hud::contains(s.whole(), point)) => {
+                Shape::Crosshair
+            }
             None => Shape::Default,
         }
     }
@@ -1278,6 +1574,7 @@ impl App {
         &mut self,
         id: u64,
         serial: u64,
+        edit: EditState,
         result: Result<Arc<Frame>, String>,
         qh: &QueueHandle<App>,
     ) {
@@ -1289,13 +1586,10 @@ impl App {
         };
         editor.previewing = false;
         match result {
-            // Frames for an outdated size wait for the preview already requested.
             Ok(frame) => {
-                let (_, _, w, h) = pin.content_px();
-                if (frame.width, frame.height) == (w, h) || pin.base.is_none() {
-                    pin.shown = None;
-                    self.present(id, frame, None, false, qh);
-                }
+                editor.based = Some(edit);
+                pin.shown = None;
+                self.present(id, frame, None, false, qh);
             }
             // The edits stay so the change that failed can be undone.
             Err(error) => self.toast(id, error),

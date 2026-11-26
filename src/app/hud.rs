@@ -1,4 +1,5 @@
-//! Draws the editor dock below a pin's image, the crop box over it and status messages.
+//! Draws the editor dock below a pin's image, the crop and stretch handles over it and status
+//! messages.
 use super::{
     App, Pin,
     editor::{Control, Editor, Lossy, Tool, scale_fraction},
@@ -25,7 +26,7 @@ use std::{
 };
 use wayland_client::{
     Proxy, QueueHandle,
-    protocol::{wl_buffer, wl_shm},
+    protocol::{wl_buffer, wl_shm, wl_subsurface, wl_surface},
 };
 
 const FONT: f32 = 12.0;
@@ -239,7 +240,7 @@ fn adjust(editor: &Editor, labels: &mut Labels, scale: f32) -> [Vec<Item>; 2] {
 
 fn crop(editor: &Editor, labels: &mut Labels, scale: f32) -> [Vec<Item>; 2] {
     let live = editor.live();
-    let mut tools = vec![
+    let tools = vec![
         button(
             labels,
             scale,
@@ -255,12 +256,8 @@ fn crop(editor: &Editor, labels: &mut Labels, scale: f32) -> [Vec<Item>; 2] {
             Control::Scaling(true),
             editor.scaling,
         )
-        .set(true, live.resize.is_some()),
+        .set(true, live.resize.is_some() || live.flip_h || live.flip_v),
     ];
-    tools.extend(
-        [("Flip H", Control::FlipH), ("Flip V", Control::FlipV)]
-            .map(|(label, control)| button(labels, scale, label, control, false)),
-    );
     let slider = if editor.scaling {
         let percent = editor.percent();
         let (w, h) = live.output(editor.size);
@@ -374,25 +371,24 @@ fn export(editor: &Editor, labels: &mut Labels, scale: f32) -> [Vec<Item>; 2] {
     [formats, options]
 }
 
-/// Lays out the dock of `editor` at the bottom of a window of logical `size`, showing
-/// `toast` in place of the tab controls.
+/// Lays out the dock of `editor` at a logical `width`, showing `toast` in place of the tab
+/// controls.
 pub(super) fn layout(
     editor: &Editor,
     toast: Option<&str>,
     labels: &mut Labels,
     scale: f32,
-    (width, height): (f32, f32),
+    width: f32,
 ) -> Vec<Widget> {
-    let top = height - DOCK as f32;
     let mut widgets = vec![Widget {
-        rect: (0.0, top, width, DOCK as f32),
+        rect: (0.0, 0.0, width, DOCK as f32),
         control: None,
         look: Look::Dock,
     }];
     let center = width / 2.0;
     if let Some(toast) = toast {
         widgets.push(Widget {
-            rect: (0.0, top + PAD, width, 2.0 * ROW + GAP),
+            rect: (0.0, PAD, width, 2.0 * ROW + GAP),
             control: None,
             look: Look::Text(toast.into()),
         });
@@ -408,11 +404,11 @@ pub(super) fn layout(
                 &mut widgets,
                 items,
                 center,
-                top + PAD + index as f32 * (ROW + GAP),
+                PAD + index as f32 * (ROW + GAP),
             );
         }
     }
-    let y = top + 3.0 * PAD + 2.0 * ROW + GAP;
+    let y = 3.0 * PAD + 2.0 * ROW + GAP;
     let edited = !editor.live().is_identity() || editor.confirm || editor.cutting.is_some();
     let reset = button(labels, scale, "Reset", Control::Reset, false).set(edited, false);
     place(&mut widgets, vec![reset], MARGIN, y);
@@ -646,10 +642,20 @@ fn draw_widgets(
     }
 }
 
-/// Dims outside the crop box and outlines it with a rule-of-thirds grid, corner brackets
-/// and edge bars.
-fn draw_crop(canvas: &mut PixmapMut, content: Rect, crop: Rect, scale: f32) {
-    let (cx, cy, cw, ch) = content;
+/// The lines along the inside of `rect`.
+fn outline((x, y, w, h): Rect) -> [Rect; 4] {
+    [
+        (x, y, w, 1.0),
+        (x, y + h - 1.0, w, 1.0),
+        (x, y, 1.0, h),
+        (x + w - 1.0, y, 1.0, h),
+    ]
+}
+
+/// Dims the window outside the crop box and outlines the box with a rule-of-thirds grid,
+/// corner brackets and edge bars.
+fn draw_crop(canvas: &mut PixmapMut, window: (f32, f32), crop: Rect, scale: f32) {
+    let (cx, cy, cw, ch) = (0.0, 0.0, window.0, window.1);
     let (x, y, w, h) = crop;
     let dim = color(0, 140);
     let bands = [
@@ -668,12 +674,7 @@ fn draw_crop(canvas: &mut PixmapMut, content: Rect, crop: Rect, scale: f32) {
         ]
     });
     let grid = grid.as_flattened();
-    let border = [
-        (x, y, w, 1.0),
-        (x, y + h - 1.0, w, 1.0),
-        (x, y, 1.0, h),
-        (x + w - 1.0, y, 1.0, h),
-    ];
+    let border = outline(crop);
     let (thick, arm) = (3.0, (w / 2.0).min(h / 2.0).min(18.0));
     let between = |x0: f32, x1: f32, y0: f32, y1: f32| {
         (x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs())
@@ -703,6 +704,30 @@ fn draw_crop(canvas: &mut PixmapMut, content: Rect, crop: Rect, scale: f32) {
     halo(canvas, grid, &color(0, 90), scale);
     halo(canvas, border.iter().chain(&handles), &color(0, 180), scale);
     for (rects, alpha) in [(grid, 80), (&border[..], 230), (&handles[..], 255)] {
+        for &rect in rects {
+            square(canvas, rect, &color(255, alpha), scale);
+        }
+    }
+}
+
+/// Outlines the stretched image with square handles on its edges and corners, kept inside
+/// the window.
+fn draw_stretch(canvas: &mut PixmapMut, window: (f32, f32), rect: Rect, scale: f32) {
+    const SIDE: f32 = 8.0;
+    let (x, y, w, h) = rect;
+    let mut handles = Vec::with_capacity(8);
+    for fy in [0.0, 0.5, 1.0] {
+        for fx in [0.0, 0.5, 1.0] {
+            if (fx, fy) != (0.5, 0.5) {
+                let left = (x + w * fx - SIDE / 2.0).min(window.0 - SIDE).max(0.0);
+                let top = (y + h * fy - SIDE / 2.0).min(window.1 - SIDE).max(0.0);
+                handles.push((left, top, SIDE, SIDE));
+            }
+        }
+    }
+    let border = outline(rect);
+    halo(canvas, border.iter().chain(&handles), &color(0, 180), scale);
+    for (rects, alpha) in [(&border[..], 230), (&handles[..], 255)] {
         for &rect in rects {
             square(canvas, rect, &color(255, alpha), scale);
         }
@@ -745,40 +770,67 @@ struct Slot {
     buffer: wl_buffer::WlBuffer,
     busy: Busy,
 }
-/// Buffer size, content area, edit mode and the part of the frame shown that a backdrop was
-/// drawn for.
-type Key = ((i32, i32), (i32, i32, i32, i32), bool, Option<[f64; 4]>);
+/// Buffer size, where the frame goes and edit mode that a backdrop was drawn for.
+type Key = ((i32, i32), [f64; 6], bool);
 /// Overlay buffers reused across redraws and the scaled frame they start from.
 #[derive(Default)]
 pub(super) struct Cache {
     backdrop: Option<(Arc<Frame>, Key, Pixmap)>,
     slots: Vec<Slot>,
 }
-impl Cache {
-    fn clear_slots(&mut self) {
-        for slot in self.slots.drain(..) {
-            slot.buffer.destroy();
-        }
-    }
-}
 impl Drop for Cache {
     fn drop(&mut self) {
-        self.clear_slots();
+        clear(&mut self.slots);
     }
 }
+fn clear(slots: &mut Vec<Slot>) {
+    for slot in slots.drain(..) {
+        slot.buffer.destroy();
+    }
+}
+/// A buffer of `size` the compositor released, reusing those of the same size.
+fn slot<'a>(
+    slots: &'a mut Vec<Slot>,
+    size: (i32, i32),
+    (shm, abgr): (&wl_shm::WlShm, bool),
+    qh: &QueueHandle<App>,
+) -> Result<&'a mut Slot> {
+    if (slots.first()).is_some_and(|s| (s.pixels.width, s.pixels.height) != size) {
+        clear(slots);
+    }
+    let index = match slots.iter().position(|s| !s.busy.load(Ordering::Relaxed)) {
+        Some(index) => index,
+        None => {
+            let pixels = Pixels::new(size.0, size.1)?;
+            let busy = Busy::default();
+            let buffer = wayland::buffer(shm, &pixels.file, size, abgr, qh, busy.clone());
+            slots.push(Slot {
+                pixels,
+                buffer,
+                busy,
+            });
+            slots.len() - 1
+        }
+    };
+    Ok(&mut slots[index])
+}
 
-/// Draws `base`, or the part of it being inspected, into the content area of a buffer, over
-/// the editor background in edit mode.
-fn backdrop(base: &Frame, ((bw, bh), content, editing, shown): Key) -> Result<Pixmap> {
+/// Draws `base` where `placement` maps its pixels, over the editor background in edit mode.
+fn backdrop(base: &Frame, ((bw, bh), placement, editing): Key) -> Result<Pixmap> {
     let mut canvas = Pixmap::new(bw as u32, bh as u32).ok_or("invalid HUD size")?;
     if editing {
         canvas.fill(Color::from_rgba8(22, 22, 22, 255));
     }
-    let (px, py, pw, ph) = content;
     let map = base.map()?;
     let source = PixmapRef::from_bytes(&map, base.width as u32, base.height as u32)
         .ok_or("invalid frame size")?;
-    let exact = shown.is_none() && (base.width, base.height) == (pw, ph);
+    // Whole pixel moves, quarter turns and mirrors copy pixels exactly.
+    let snapped = placement.map(f64::round);
+    let exact = placement
+        .iter()
+        .zip(&snapped)
+        .all(|(v, s)| (v - s).abs() < 1e-6)
+        && snapped[..4].iter().all(|v| v.abs() <= 1.0);
     let paint = PixmapPaint {
         blend_mode: BlendMode::Source,
         quality: if exact {
@@ -788,76 +840,115 @@ fn backdrop(base: &Frame, ((bw, bh), content, editing, shown): Key) -> Result<Pi
         },
         ..Default::default()
     };
-    let [sx, sy, sw, sh] =
-        shown.unwrap_or([0.0, 0.0, f64::from(base.width), f64::from(base.height)]);
-    let (fx, fy) = (f64::from(pw) / sw, f64::from(ph) / sh);
-    let transform = Transform::from_row(
-        fx as f32,
-        0.0,
-        0.0,
-        fy as f32,
-        (f64::from(px) - sx * fx) as f32,
-        (f64::from(py) - sy * fy) as f32,
-    );
-    canvas.draw_pixmap(0, 0, source, &paint, transform, None);
+    let [a, b, c, d, e, f] = if exact { snapped } else { placement }.map(|v| v as f32);
+    let transform = Transform::from_row(a, b, c, d, e, f);
+    // Dragging the rotation redraws this every frame, so bands of rows draw on separate cores.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let (stride, rows) = (bw as usize * 4, (bh as usize).div_ceil(threads));
+    std::thread::scope(|scope| {
+        for (index, band) in canvas.data_mut().chunks_mut(rows * stride).enumerate() {
+            scope.spawn(move || {
+                let height = (band.len() / stride) as u32;
+                if let Some(mut band) = PixmapMut::from_bytes(band, bw as u32, height) {
+                    let top = (index * rows) as f32;
+                    let transform = transform.post_translate(0.0, -top);
+                    band.draw_pixmap(0, 0, source, &paint, transform, None);
+                }
+            });
+        }
+    });
     Ok(canvas)
 }
 
-/// Draws `base` into the content area of `pin` with the crop box over it and the dock below
+/// Draws `base` where `placement` maps its pixels with the crop box or stretch handles over
 /// it in edit mode, or a toast on top otherwise, into a buffer the compositor released.
 pub(super) fn compose(
     pin: &Pin,
     cache: &mut Cache,
     base: &Arc<Frame>,
+    placement: [f64; 6],
     labels: &mut Labels,
-    (shm, abgr): (&wl_shm::WlShm, bool),
+    shm: (&wl_shm::WlShm, bool),
     qh: &QueueHandle<App>,
 ) -> Result<wl_buffer::WlBuffer> {
     let scale = pin.scale as f32;
     let size @ (bw, bh) = (pin.size.0 * pin.scale, pin.size.1 * pin.scale);
-    let editor = pin.editor.as_deref().filter(|e| e.active);
-    let key = (size, pin.content_px(), editor.is_some(), pin.source_rect());
-    if (cache.slots.first()).is_some_and(|s| (s.pixels.width, s.pixels.height) != size) {
-        cache.clear_slots();
-    }
-    // Pointer motion only moves the crop box and dock, so the scaled image is reused.
+    let editing = pin.editing();
+    let key = (size, placement, editing);
+    // Pointer motion only moves the crop box and handles, so the drawn image is reused.
     let backdrop = match &mut cache.backdrop {
         Some((frame, k, pixmap)) if Arc::ptr_eq(frame, base) && *k == key => pixmap,
         cached => &mut cached.insert((base.clone(), key, backdrop(base, key)?)).2,
     };
-    let index = match cache
-        .slots
-        .iter()
-        .position(|s| !s.busy.load(Ordering::Relaxed))
-    {
-        Some(index) => index,
-        None => {
-            let pixels = Pixels::new(bw, bh)?;
-            let busy = Busy::default();
-            let buffer = wayland::buffer(shm, &pixels.file, size, abgr, qh, busy.clone());
-            cache.slots.push(Slot {
-                pixels,
-                buffer,
-                busy,
-            });
-            cache.slots.len() - 1
-        }
-    };
-    let slot = &mut cache.slots[index];
+    let slot = slot(&mut cache.slots, size, shm, qh)?;
     slot.pixels.mapping.copy_from_slice(backdrop.data());
     let mut canvas = PixmapMut::from_bytes(&mut slot.pixels.mapping, bw as u32, bh as u32)
         .ok_or("invalid HUD size")?;
     let window = (pin.size.0 as f32, pin.size.1 as f32);
-    let toast = pin.toast.as_ref().map(|(text, _)| text.as_str());
-    if let Some(editor) = editor {
+    if editing {
         if let Some(crop) = pin.crop_rect() {
-            draw_crop(&mut canvas, pin.content_rect(), crop, scale);
+            draw_crop(&mut canvas, window, crop, scale);
         }
-        let widgets = layout(editor, toast, labels, scale, window);
-        draw_widgets(&mut canvas, &widgets, editor.hover, labels, scale);
-    } else if let Some(text) = toast {
+        if let Some(rect) = pin.scale_rect() {
+            draw_stretch(&mut canvas, window, rect, scale);
+        }
+    } else if let Some((text, _)) = &pin.toast {
         draw_toast(&mut canvas, labels, text, window.0, scale);
     }
     slot.busy.store(true, Ordering::Relaxed);
     Ok(slot.buffer.clone())
+}
+
+/// Identifies the dock surface of a pin.
+pub(super) struct DockOf(pub(super) u64);
+/// The dock of an editing pin, a subsurface below the image that leaves the window geometry,
+/// and so the window position, untouched.
+pub(super) struct Dock {
+    surface: wl_surface::WlSurface,
+    subsurface: wl_subsurface::WlSubsurface,
+    cache: Cache,
+}
+impl Dock {
+    pub(super) fn new(
+        surface: wl_surface::WlSurface,
+        subsurface: wl_subsurface::WlSubsurface,
+    ) -> Self {
+        Self {
+            surface,
+            subsurface,
+            cache: Cache::default(),
+        }
+    }
+    /// Draws the dock of `pin` and commits it, which shows once the image surface commits.
+    pub(super) fn show(
+        &mut self,
+        pin: &Pin,
+        labels: &mut Labels,
+        shm: (&wl_shm::WlShm, bool),
+        qh: &QueueHandle<App>,
+    ) -> Result<()> {
+        let editor = pin.editor.as_deref().ok_or("the pin is not editing")?;
+        let (x, y, width) = pin.dock_rect();
+        let size @ (bw, bh) = (width * pin.scale, DOCK * pin.scale);
+        let slot = slot(&mut self.cache.slots, size, shm, qh)?;
+        let mut canvas = PixmapMut::from_bytes(&mut slot.pixels.mapping, bw as u32, bh as u32)
+            .ok_or("invalid HUD size")?;
+        let scale = pin.scale as f32;
+        let toast = pin.toast.as_ref().map(|(text, _)| text.as_str());
+        let widgets = layout(editor, toast, labels, scale, width as f32);
+        draw_widgets(&mut canvas, &widgets, editor.hover, labels, scale);
+        slot.busy.store(true, Ordering::Relaxed);
+        self.surface.set_buffer_scale(pin.scale);
+        self.surface.attach(Some(&slot.buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, bw, bh);
+        self.surface.commit();
+        self.subsurface.set_position(x, y);
+        Ok(())
+    }
+}
+impl Drop for Dock {
+    fn drop(&mut self) {
+        self.subsurface.destroy();
+        self.surface.destroy();
+    }
 }

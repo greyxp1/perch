@@ -14,7 +14,8 @@ use wayland_client::{
     Proxy, QueueHandle,
     protocol::{
         wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
-        wl_data_offer, wl_data_source, wl_keyboard, wl_pointer, wl_seat, wl_shm, wl_surface,
+        wl_data_offer, wl_data_source, wl_keyboard, wl_pointer, wl_seat, wl_shm, wl_subcompositor,
+        wl_surface,
     },
 };
 use wayland_protocols::{
@@ -42,6 +43,8 @@ struct Seat {
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pin: Option<u64>,
+    /// Whether the pointer is over the dock of `pin` rather than its image.
+    dock: bool,
     key_pin: Option<u64>,
     position: (f64, f64),
     dragging: bool,
@@ -97,6 +100,7 @@ struct Pin {
     callback: Option<(wl_callback::WlCallback, Instant)>,
     visible: bool,
     editor: Option<Box<editor::Editor>>,
+    dock: Option<hud::Dock>,
     /// The latest rendered frame, shown under the HUD and toast.
     base: Option<Arc<Frame>>,
     /// The image area the base shows, unless it is an edit preview.
@@ -206,6 +210,7 @@ impl Pin {
         self.constraints();
         if self.buffer.is_some() {
             self.viewport.set_destination(self.size.0, self.size.1);
+            self.xdg.set_window_geometry(0, 0, self.size.0, self.size.1);
             self.surface.commit();
         }
         self.invalidate();
@@ -217,6 +222,7 @@ impl Pin {
 impl Drop for Pin {
     fn drop(&mut self) {
         worker::cancel(&self.token);
+        self.dock = None;
         self.viewport.destroy();
         self.toplevel.destroy();
         self.xdg.destroy();
@@ -245,6 +251,7 @@ impl Drop for Pending {
 #[derive(Default)]
 struct App {
     compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     viewporter: Option<wp_viewporter::WpViewporter>,
@@ -329,6 +336,7 @@ impl App {
             callback: None,
             visible: true,
             editor: None,
+            dock: None,
             base: None,
             shown: None,
             motion: None,
@@ -603,7 +611,8 @@ impl App {
             apply(self, qh);
         }
     }
-    /// Attaches the latest frame, with the HUD and toast drawn over it when shown.
+    /// Attaches the latest frame, with the HUD and toast drawn over it when shown, and the
+    /// dock below it while editing.
     fn attach(&mut self, id: u64, qh: &QueueHandle<Self>) {
         let Some(pin) = self.pins.get_mut(&id) else {
             return;
@@ -613,14 +622,17 @@ impl App {
         };
         let shm = (self.shm.as_ref().unwrap(), self.abgr);
         pin.settle();
-        let overlay = pin.overlay().then(|| {
+        // An editor waiting for a preview keeps the last image and window size.
+        let placement = pin.placement((base.width, base.height));
+        let overlay = placement.filter(|_| pin.overlay()).and_then(|placement| {
             let mut cache = std::mem::take(&mut pin.hud);
-            let buffer = hud::compose(pin, &mut cache, &base, &mut self.labels, shm, qh);
+            let buffer = hud::compose(pin, &mut cache, &base, placement, &mut self.labels, shm, qh);
             pin.hud = cache;
             buffer.inspect_err(|error| eprintln!("perch: {error}")).ok()
         });
-        let (buffer, source) = match overlay.flatten() {
+        let (buffer, source) = match overlay {
             Some(buffer) => (Some(buffer), None),
+            None if placement.is_none() => (None, None),
             None => {
                 pin.hud = hud::Cache::default();
                 // Inspection keeps the attached buffer, so the compositor pans and zooms it
@@ -643,9 +655,31 @@ impl App {
             pin.surface.attach(Some(&buffer), 0, 0);
             pin.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         }
-        let [x, y, w, h] = source.unwrap_or([-1.0; 4]);
-        pin.viewport.set_source(x, y, w, h);
-        pin.viewport.set_destination(pin.size.0, pin.size.1);
+        if placement.is_some() {
+            let [x, y, w, h] = source.unwrap_or([-1.0; 4]);
+            pin.viewport.set_source(x, y, w, h);
+            pin.viewport.set_destination(pin.size.0, pin.size.1);
+        }
+        // The geometry leaves out the dock, so the compositor neither moves the window nor
+        // draws its border around the dock. Edit mode keeps the window size.
+        if placement.is_some() || pin.editing() {
+            pin.xdg.set_window_geometry(0, 0, pin.size.0, pin.size.1);
+        }
+        if !pin.editing() {
+            pin.dock = None;
+        } else if let (Some(compositor), Some(subcompositor)) =
+            (&self.compositor, &self.subcompositor)
+        {
+            let mut dock = pin.dock.take().unwrap_or_else(|| {
+                let surface = compositor.create_surface(qh, hud::DockOf(id));
+                let subsurface = subcompositor.get_subsurface(&surface, &pin.surface, qh, ());
+                hud::Dock::new(surface, subsurface)
+            });
+            if let Err(error) = dock.show(pin, &mut self.labels, shm, qh) {
+                eprintln!("perch: {error}");
+            }
+            pin.dock = Some(dock);
+        }
         pin.redraw = false;
         if pin.inspect && pin.work == Work::Idle && !pin.covered() && pin.shown != Some(pin.view())
         {

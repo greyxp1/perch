@@ -1,4 +1,4 @@
-use super::{App, Seat, Work, editor::Clip, hud, worker::Worker};
+use super::{App, Pin, Seat, Work, editor::Clip, hud, worker::Worker};
 use crate::shm::Frame;
 use crate::{Result, ipc};
 use rustix::{
@@ -6,6 +6,7 @@ use rustix::{
     io::Errno,
 };
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::Write,
     os::fd::{AsFd, OwnedFd},
@@ -18,7 +19,7 @@ use wayland_client::{
     protocol::{
         wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
         wl_data_offer, wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     },
 };
 use wayland_protocols::{
@@ -93,6 +94,7 @@ dispatch!(
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()))
                 }
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+                "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
                 "xdg_wm_base" if version >= 4 => {
                     state.wm_base = Some(registry.bind(name, 4, qh, ()))
                 }
@@ -117,6 +119,7 @@ dispatch!(
                             pointer: None,
                             keyboard: None,
                             pin: None,
+                            dock: false,
                             key_pin: None,
                             position: (0.0, 0.0),
                             dragging: false,
@@ -271,13 +274,18 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
             surface_y,
             ..
         } => {
-            seat.pin = surface.data::<u64>().copied();
-            seat.position = (surface_x, surface_y);
+            let dock = surface.data::<hud::DockOf>();
+            (seat.pin, seat.dock) = (
+                surface.data::<u64>().or(dock.map(|d| &d.0)).copied(),
+                dock.is_some(),
+            );
+            let origin = origin(&state.pins, seat);
+            seat.position = (surface_x + origin.0, surface_y + origin.1);
             (seat.enter, seat.shape) = (serial, None);
         }
         wl_pointer::Event::Leave { .. } => {
             let pin = seat.pin.take();
-            seat.shape = None;
+            (seat.shape, seat.dock) = (None, false);
             seat.dragging = false;
             if let Some(id) = pin {
                 state.edit_leave(id);
@@ -288,15 +296,15 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
             surface_y,
             ..
         } => {
-            let old = seat.position;
-            seat.position = (surface_x, surface_y);
-            let (pin, dragging) = (seat.pin, seat.dragging);
+            let (old, origin) = (seat.position, origin(&state.pins, seat));
+            seat.position = (surface_x + origin.0, surface_y + origin.1);
+            let (pin, dragging, position) = (seat.pin, seat.dragging, seat.position);
             if let Some(id) = pin
                 && state.editing(id)
             {
-                state.edit_motion(id, (surface_x, surface_y));
+                state.edit_motion(id, position);
             } else if dragging && let Some(pin) = pin.and_then(|id| state.pins.get_mut(&id)) {
-                pin.pan((surface_x - old.0, surface_y - old.1));
+                pin.pan((position.0 - old.0, position.1 - old.1));
             }
         }
         wl_pointer::Event::Button {
@@ -545,6 +553,8 @@ dispatch!(
 delegate_noop!(App: ignore wl_data_offer::WlDataOffer);
 delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
+delegate_noop!(App: wl_subcompositor::WlSubcompositor);
+delegate_noop!(App: wl_subsurface::WlSubsurface);
 dispatch!(wl_surface::WlSurface, u64, |state, _, event, id, _| {
     if let wl_surface::Event::PreferredBufferScale { factor } = event
         && let Some(pin) = state.pins.get_mut(id)
@@ -554,6 +564,8 @@ dispatch!(wl_surface::WlSurface, u64, |state, _, event, id, _| {
         pin.invalidate();
     }
 });
+// The dock draws at the scale of its pin, so its surface needs no events.
+dispatch!(wl_surface::WlSurface, hud::DockOf, |_, _, _, _, _| {});
 // Base buffers keep their frame, which tells whether the frame is already attached.
 dispatch!(wl_buffer::WlBuffer, Arc<Frame>, |_, _, _, _, _| {});
 // Release is the only buffer event.
@@ -564,6 +576,17 @@ delegate_noop!(App: ignore wp_viewporter::WpViewporter);
 delegate_noop!(App: ignore wp_viewport::WpViewport);
 delegate_noop!(App: wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 delegate_noop!(App: wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
+
+/// Where the surface under the pointer of `seat` sits relative to the image of its pin.
+fn origin(pins: &BTreeMap<u64, Pin>, seat: &Seat) -> (f64, f64) {
+    match seat.pin.and_then(|id| pins.get(&id)).filter(|_| seat.dock) {
+        Some(pin) => {
+            let (x, y, _) = pin.dock_rect();
+            (f64::from(x), f64::from(y))
+        }
+        None => (0.0, 0.0),
+    }
+}
 
 impl App {
     /// Shows the cursor that fits the pointer position of seat `name`.
@@ -608,6 +631,7 @@ pub fn run() -> Result<()> {
     if app.compositor.is_none()
         || app.shm.is_none()
         || app.wm_base.is_none()
+        || app.subcompositor.is_none()
         || app.viewporter.is_none()
         || app.seats.is_empty()
     {

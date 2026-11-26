@@ -43,7 +43,7 @@ impl EditState {
         quarter.rem_euclid(4) as u8
     }
     /// The rotation beyond the nearest quarter turn, within ±45°.
-    fn straighten(&self) -> i16 {
+    pub fn straighten(&self) -> i16 {
         self.rotate - 900 * quarter(self.rotate)
     }
     /// The size of `size` after rotating.
@@ -103,7 +103,15 @@ impl EditState {
             }
         });
         // A mirrored rotation turns the other way.
+        let old = quarter(self.rotate);
         self.rotate = -self.rotate;
+        // At exact 45° ties, negating can cross a quarter boundary; keep crop/resize in frame.
+        let (mut w, mut h) = (w, h);
+        for _ in 0..(quarter(self.rotate) - (-old)).rem_euclid(4) {
+            self.crop = self.crop.map(|(x, y, cw, ch)| (h - y - ch, x, ch, cw));
+            self.resize = self.resize.map(|(rw, rh)| (rh, rw));
+            (w, h) = (h, w);
+        }
         if horizontal {
             self.flip_h = !self.flip_h;
         } else {
@@ -310,6 +318,47 @@ impl EditState {
         let (left, top) = (low(x0, frame.0), low(y0, frame.1));
         let (right, bottom) = (high(x1, left, frame.0), high(y1, top, frame.1));
         (left, top, right - left, bottom - top)
+    }
+
+    /// The map `[a, b, c, d, e, f]` taking a point of the unrotated source of `size` to the
+    /// straightened frame that crops refer to, as `(a x + c y + e, b x + d y + f)`.
+    pub fn frame_map(&self, size: (u32, u32)) -> [f64; 6] {
+        let frame = self.oriented(size);
+        let (fw, fh) = (f64::from(frame.0), f64::from(frame.1));
+        // The source point of an oriented point, the continuous form of `orient`.
+        let source = |x: f64, y: f64| {
+            let mut point = (
+                if self.flip_h { fw - x } else { x },
+                if self.flip_v { fh - y } else { y },
+            );
+            let mut width = fw;
+            for _ in 0..self.turns() {
+                point = (point.1, width - point.0);
+                width = if width == fw { fh } else { fw };
+            }
+            point
+        };
+        let (o, x, y) = (source(0.0, 0.0), source(1.0, 0.0), source(0.0, 1.0));
+        // Turns and flips are orthogonal, so their inverse is the transpose.
+        let (a, b, c, d) = (x.0 - o.0, y.0 - o.0, x.1 - o.1, y.1 - o.1);
+        let (sin, cos) = (f64::from(self.straighten()) / 10.0).to_radians().sin_cos();
+        let zoom = self.zoom(frame);
+        // The inverse of `unstraighten` after the inverse of the orientation.
+        let m = [
+            zoom * (cos * a - sin * b),
+            zoom * (sin * a + cos * b),
+            zoom * (cos * c - sin * d),
+            zoom * (sin * c + cos * d),
+        ];
+        let (cx, cy) = (fw / 2.0, fh / 2.0);
+        [
+            m[0],
+            m[1],
+            m[2],
+            m[3],
+            cx - m[0] * o.0 - m[2] * o.1 - zoom * (cos * cx - sin * cy),
+            cy - m[1] * o.0 - m[3] * o.1 - zoom * (sin * cx + cos * cy),
+        ]
     }
 
     /// The area of the unrotated source of `size` that the crop keeps.
