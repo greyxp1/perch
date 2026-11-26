@@ -1,10 +1,11 @@
-//! Draws the editing controls, crop box and status messages over a pin's frame.
+//! Draws the editor dock below a pin's image, the crop box over it and status messages.
 use super::{
-    Pin,
-    editor::{Control, Editor, Lossy, Tool},
+    App, Pin,
+    editor::{Control, Editor, Lossy, Tool, scale_fraction},
+    wayland,
 };
 use crate::{
-    Result,
+    Result, cutout,
     encode::Format,
     shm::{Frame, Pixels},
 };
@@ -17,20 +18,31 @@ use resvg::{
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use wayland_client::{
+    Proxy, QueueHandle,
+    protocol::{wl_buffer, wl_shm},
 };
 
 const FONT: f32 = 12.0;
 const ROW: f32 = 26.0;
 const PAD: f32 = 6.0;
-const GAP: f32 = 2.0;
+const GAP: f32 = 4.0;
 const INSET: f32 = 8.0;
 const MARGIN: f32 = 10.0;
-const SLIDER: f32 = 140.0;
-const HANDLE: f32 = 8.0;
-/// Minimum window height in edit mode, which fits the tallest panel above the bar.
-const MIN_HEIGHT: f32 = 260.0;
-pub(super) const FORMATS: [(Option<Format>, &str); 11] = [
+const SLIDER: f32 = 120.0;
+const SCRUBBER: f32 = 280.0;
+/// How far from the crop frame its edges and corners can be grabbed.
+const GRAB: f32 = 18.0;
+/// The widest scale label, which keeps the slider still while the size changes.
+const SCALE_WIDEST: &str = "00000×00000  000%";
+/// Logical height of the dock: two rows of tab controls, a divider and the tab bar.
+pub(super) const DOCK: i32 = (4.0 * PAD + 3.0 * ROW + GAP) as i32;
+const FORMATS: [(Option<Format>, &str); 11] = [
     (None, "Same"),
     (Some(Format::Png), "PNG"),
     (Some(Format::Jpeg), "JPEG"),
@@ -44,10 +56,16 @@ pub(super) const FORMATS: [(Option<Format>, &str); 11] = [
     (Some(Format::Qoi), "QOI"),
 ];
 const TONES: [&str; 3] = ["Brightness", "Contrast", "Saturation"];
+const TABS: [(Tool, &str); 4] = [
+    (Tool::Adjust, "Adjust"),
+    (Tool::Crop, "Crop"),
+    (Tool::Cutout, "Cutout"),
+    (Tool::Export, "Export"),
+];
 
 /// A rectangle `(x, y, width, height)` in logical window pixels.
 pub(super) type Rect = (f32, f32, f32, f32);
-fn contains((x, y, w, h): Rect, (px, py): (f32, f32)) -> bool {
+pub(super) fn contains((x, y, w, h): Rect, (px, py): (f32, f32)) -> bool {
     px >= x && py >= y && px < x + w && py < y + h
 }
 
@@ -111,13 +129,19 @@ fn render_text(text: &str, px: f32) -> Option<Pixmap> {
 }
 
 enum Look {
-    Panel,
+    /// The dock background with the divider above the tab bar.
+    Dock,
     Button {
         label: String,
         on: bool,
         enabled: bool,
+        /// Marks an adjusted parameter.
+        dot: bool,
     },
     Slider(f32),
+    /// Tick marks with the value marked and filled from the center.
+    Scrubber(f32),
+    Progress(f32),
     Text(String),
 }
 pub(super) struct Widget {
@@ -130,25 +154,27 @@ struct Item {
     control: Option<Control>,
     look: Look,
 }
+impl Item {
+    fn set(mut self, enabled: bool, dot: bool) -> Self {
+        if let Look::Button {
+            enabled: e, dot: d, ..
+        } = &mut self.look
+        {
+            (*e, *d) = (enabled, dot);
+        }
+        self
+    }
+}
 
 fn button(labels: &mut Labels, scale: f32, label: &str, control: Control, on: bool) -> Item {
-    toggle(labels, scale, label, control, on, true)
-}
-fn toggle(
-    labels: &mut Labels,
-    scale: f32,
-    label: &str,
-    control: Control,
-    on: bool,
-    enabled: bool,
-) -> Item {
     Item {
         width: labels.width(label, scale) + 2.0 * INSET,
         control: Some(control),
         look: Look::Button {
             label: label.to_owned(),
             on,
-            enabled,
+            enabled: true,
+            dot: false,
         },
     }
 }
@@ -159,111 +185,29 @@ fn text(labels: &mut Labels, scale: f32, label: String, width: Option<f32>) -> I
         look: Look::Text(label),
     }
 }
-fn slider(control: Control, fraction: f32) -> Item {
+fn bar(control: Option<Control>, width: f32, look: Look) -> Item {
     Item {
-        width: SLIDER,
-        control: Some(control),
-        look: Look::Slider(fraction),
+        width,
+        control,
+        look,
     }
 }
 
-/// Places rows in a panel centered at `center` whose bottom edge is at `bottom`.
-fn panel(widgets: &mut Vec<Widget>, rows: Vec<Vec<Item>>, center: f32, bottom: f32) -> f32 {
-    let row_width = |row: &[Item]| {
-        row.iter().map(|i| i.width).sum::<f32>() + GAP * row.len().saturating_sub(1) as f32
-    };
-    let width = rows.iter().map(|r| row_width(r)).fold(0.0, f32::max) + 2.0 * PAD;
-    let height = rows.len() as f32 * (ROW + GAP) - GAP + 2.0 * PAD;
-    let (x, top) = ((center - width / 2.0).round(), bottom - height);
-    widgets.push(Widget {
-        rect: (x, top, width, height),
-        control: None,
-        look: Look::Panel,
-    });
-    for (index, row) in rows.into_iter().enumerate() {
-        let y = top + PAD + index as f32 * (ROW + GAP);
-        let mut left = x + PAD;
-        for item in row {
-            widgets.push(Widget {
-                rect: (left, y, item.width, ROW),
-                control: item.control,
-                look: item.look,
-            });
-            left += item.width + GAP;
-        }
+/// Places `items` in a row from `left` at `y`.
+fn place(widgets: &mut Vec<Widget>, items: Vec<Item>, mut left: f32, y: f32) {
+    for item in items {
+        widgets.push(Widget {
+            rect: (left, y, item.width, ROW),
+            control: item.control,
+            look: item.look,
+        });
+        left += item.width + GAP;
     }
-    top
 }
-
-fn toolbar(editor: &Editor, labels: &mut Labels, scale: f32) -> Vec<Item> {
-    let tool = editor.tool;
-    let history = &editor.history;
-    let mut items = vec![
-        button(
-            labels,
-            scale,
-            "Crop",
-            Control::Tool(Tool::Crop),
-            tool == Some(Tool::Crop),
-        ),
-        button(labels, scale, "Rotate", Control::Rotate, false),
-        button(labels, scale, "Flip H", Control::FlipH, false),
-        button(labels, scale, "Flip V", Control::FlipV, false),
-        button(
-            labels,
-            scale,
-            "Cutout",
-            Control::Cutout,
-            history.current.cutout,
-        ),
-        button(
-            labels,
-            scale,
-            "Tone",
-            Control::Tool(Tool::Tone),
-            tool == Some(Tool::Tone),
-        ),
-        button(
-            labels,
-            scale,
-            "Resize",
-            Control::Tool(Tool::Resize),
-            tool == Some(Tool::Resize),
-        ),
-        button(
-            labels,
-            scale,
-            "Export",
-            Control::Tool(Tool::Export),
-            tool == Some(Tool::Export),
-        ),
-    ];
-    items.push(toggle(
-        labels,
-        scale,
-        "Undo",
-        Control::Undo,
-        false,
-        history.can_undo(),
-    ));
-    items.push(toggle(
-        labels,
-        scale,
-        "Redo",
-        Control::Redo,
-        false,
-        history.can_redo(),
-    ));
-    let edited = !history.current.is_identity();
-    items.push(toggle(
-        labels,
-        scale,
-        "Reset",
-        Control::Reset,
-        false,
-        edited,
-    ));
-    items
+fn row(widgets: &mut Vec<Widget>, items: Vec<Item>, center: f32, y: f32) {
+    let width =
+        items.iter().map(|i| i.width).sum::<f32>() + GAP * items.len().saturating_sub(1) as f32;
+    place(widgets, items, (center - width / 2.0).round(), y);
 }
 
 fn signed(value: i8) -> String {
@@ -274,40 +218,121 @@ fn signed(value: i8) -> String {
     }
 }
 
-fn tone(editor: &Editor, labels: &mut Labels, scale: f32) -> Vec<Vec<Item>> {
-    let name = TONES
-        .iter()
-        .map(|t| labels.width(t, scale))
-        .fold(0.0, f32::max)
-        + INSET;
-    let value = labels.width("-100", scale) + INSET;
+fn adjust(editor: &Editor, labels: &mut Labels, scale: f32) -> [Vec<Item>; 2] {
     let state = editor.history.current;
     let values = [state.brightness, state.contrast, state.saturation];
-    (0..3)
+    let params = (0..3)
         .map(|i| {
-            vec![
-                text(labels, scale, TONES[i].into(), Some(name)),
-                slider(Control::Tone(i), (f32::from(values[i]) + 100.0) / 200.0),
-                text(labels, scale, signed(values[i]), Some(value)),
-            ]
+            button(labels, scale, TONES[i], Control::Param(i), editor.tone == i)
+                .set(true, values[i] != 0)
         })
-        .collect()
-}
-
-fn resize(editor: &Editor, labels: &mut Labels, scale: f32) -> Vec<Vec<Item>> {
-    let percent = editor.percent();
-    let mut row: Vec<_> = [(75, "75%"), (50, "50%"), (25, "25%"), (100, "Original")]
-        .into_iter()
-        .map(|(p, label)| button(labels, scale, label, Control::Scale(p), percent == Some(p)))
         .collect();
-    row.push(button(labels, scale, "−", Control::Step(false), false));
-    row.push(button(labels, scale, "+", Control::Step(true), false));
-    let (w, h) = editor.history.current.output(editor.size);
-    row.push(text(labels, scale, format!("{w}×{h}"), None));
-    vec![row]
+    let value = values[editor.tone];
+    let width = labels.width("-100", scale) + INSET;
+    let fraction = (f32::from(value) + 100.0) / 200.0;
+    let scrubber = vec![
+        bar(Some(Control::Tone), SCRUBBER, Look::Scrubber(fraction)),
+        text(labels, scale, signed(value), Some(width)),
+    ];
+    [params, scrubber]
 }
 
-fn export(editor: &Editor, labels: &mut Labels, scale: f32) -> Vec<Vec<Item>> {
+fn crop(editor: &Editor, labels: &mut Labels, scale: f32) -> [Vec<Item>; 2] {
+    let live = editor.live();
+    let mut tools = vec![
+        button(
+            labels,
+            scale,
+            "Straighten",
+            Control::Scaling(false),
+            !editor.scaling,
+        )
+        .set(true, live.straighten != 0),
+        button(
+            labels,
+            scale,
+            "Scale",
+            Control::Scaling(true),
+            editor.scaling,
+        )
+        .set(true, live.resize.is_some()),
+    ];
+    tools.extend(
+        [
+            ("↺ 90°", Control::Rotate(false)),
+            ("↻ 90°", Control::Rotate(true)),
+            ("Flip H", Control::FlipH),
+            ("Flip V", Control::FlipV),
+        ]
+        .map(|(label, control)| button(labels, scale, label, control, false)),
+    );
+    let slider = if editor.scaling {
+        let percent = editor.percent();
+        let (w, h) = live.output(editor.size);
+        let width = labels.width(SCALE_WIDEST, scale) + INSET;
+        let fraction = scale_fraction(percent);
+        vec![
+            bar(Some(Control::Scale), SCRUBBER, Look::Scrubber(fraction)),
+            text(
+                labels,
+                scale,
+                format!("{w}×{h}  {percent:.0}%"),
+                Some(width),
+            ),
+        ]
+    } else {
+        let angle = live.straighten;
+        let width = labels.width("-45.0°", scale) + INSET;
+        let fraction = (f32::from(angle) + 450.0) / 900.0;
+        let degrees = match angle {
+            0 => "0°".into(),
+            _ => format!("{:+.1}°", f32::from(angle) / 10.0),
+        };
+        vec![
+            bar(
+                Some(Control::Straighten),
+                SCRUBBER,
+                Look::Scrubber(fraction),
+            ),
+            text(labels, scale, degrees, Some(width)),
+        ]
+    };
+    [tools, slider]
+}
+
+fn cutout(editor: &Editor, labels: &mut Labels, scale: f32) -> [Vec<Item>; 2] {
+    if editor.confirm {
+        let size = cutout::BYTES / 1_000_000;
+        let prompt = format!("Download RMBG-1.4 ({size} MB) for offline cutout?");
+        return [
+            vec![text(labels, scale, prompt, None)],
+            vec![
+                button(labels, scale, "Download", Control::Download, true),
+                button(labels, scale, "Cancel", Control::Cancel, false),
+            ],
+        ];
+    }
+    if let Some((status, progress)) = editor.cut_status() {
+        let bar = progress.map(|p| bar(None, SCRUBBER, Look::Progress(p)));
+        return [
+            vec![text(labels, scale, status, None)],
+            bar.into_iter().collect(),
+        ];
+    }
+    let state = editor.history.current;
+    let removed = state.cutout.is_some();
+    let (status, action) = match (removed, state.crop) {
+        (true, _) => ("Background removed", "Restore background"),
+        (false, Some(_)) => ("Only the cropped area is used", "Remove background"),
+        (false, None) => ("Crop first to pick one subject", "Remove background"),
+    };
+    [
+        vec![text(labels, scale, status.into(), None)],
+        vec![button(labels, scale, action, Control::Cutout, removed)],
+    ]
+}
+
+fn export(editor: &Editor, labels: &mut Labels, scale: f32) -> [Vec<Item>; 2] {
     let settings = editor.export;
     let formats = FORMATS
         .iter()
@@ -335,84 +360,100 @@ fn export(editor: &Editor, labels: &mut Labels, scale: f32) -> Vec<Vec<Item>> {
         ));
     }
     if lossy == Lossy::Always || (lossy == Lossy::Choice && settings.lossy) {
-        options.push(text(labels, scale, "Quality".into(), None));
         let fraction = f32::from(settings.quality - 1) / 99.0;
-        options.push(slider(Control::Quality, fraction));
-        let value = labels.width("100", scale) + INSET;
-        options.push(text(
-            labels,
-            scale,
-            settings.quality.to_string(),
-            Some(value),
-        ));
+        options.push(bar(Some(Control::Quality), SLIDER, Look::Slider(fraction)));
+        let width = labels.width("100", scale) + INSET;
+        let quality = settings.quality.to_string();
+        options.push(text(labels, scale, quality, Some(width)));
     }
     options.push(button(
         labels,
         scale,
-        "Strip",
-        Control::Keep(false),
-        !settings.keep,
-    ));
-    options.push(button(
-        labels,
-        scale,
-        "Keep",
-        Control::Keep(true),
+        "Metadata",
+        Control::Keep,
         settings.keep,
     ));
-    let mut actions = vec![
-        text(labels, scale, editor.estimate_text(), None),
-        button(labels, scale, "Save", Control::Save, false),
-    ];
+    options.push(text(labels, scale, editor.estimate_text(), None));
+    options.push(button(labels, scale, "Save", Control::Save, false));
     if let Some(enabled) = editor.can_overwrite() {
-        actions.push(toggle(
-            labels,
-            scale,
-            "Overwrite",
-            Control::Overwrite,
-            false,
-            enabled,
-        ));
+        let overwrite = button(labels, scale, "Overwrite", Control::Overwrite, false);
+        options.push(overwrite.set(enabled, false));
     }
-    vec![formats, options, actions]
+    [formats, options]
 }
 
-/// Lays out the HUD of `editor` in a window of logical `size`.
+/// Lays out the dock of `editor` at the bottom of a window of logical `size`, showing
+/// `toast` in place of the tab controls.
 pub(super) fn layout(
     editor: &Editor,
+    toast: Option<&str>,
     labels: &mut Labels,
     scale: f32,
     (width, height): (f32, f32),
 ) -> Vec<Widget> {
-    let mut widgets = Vec::new();
+    let top = height - DOCK as f32;
+    let mut widgets = vec![Widget {
+        rect: (0.0, top, width, DOCK as f32),
+        control: None,
+        look: Look::Dock,
+    }];
     let center = width / 2.0;
-    let bar = toolbar(editor, labels, scale);
-    let top = panel(&mut widgets, vec![bar], center, height - MARGIN);
-    let rows = match editor.tool {
-        Some(Tool::Tone) => tone(editor, labels, scale),
-        Some(Tool::Resize) => resize(editor, labels, scale),
-        Some(Tool::Export) => export(editor, labels, scale),
-        Some(Tool::Crop) | None => return widgets,
-    };
-    panel(&mut widgets, rows, center, top - 6.0);
+    if let Some(toast) = toast {
+        widgets.push(Widget {
+            rect: (0.0, top + PAD, width, 2.0 * ROW + GAP),
+            control: None,
+            look: Look::Text(toast.into()),
+        });
+    } else {
+        let rows = match editor.tool {
+            Tool::Adjust => adjust(editor, labels, scale),
+            Tool::Crop => crop(editor, labels, scale),
+            Tool::Cutout => cutout(editor, labels, scale),
+            Tool::Export => export(editor, labels, scale),
+        };
+        for (index, items) in rows.into_iter().enumerate() {
+            row(
+                &mut widgets,
+                items,
+                center,
+                top + PAD + index as f32 * (ROW + GAP),
+            );
+        }
+    }
+    let y = top + 3.0 * PAD + 2.0 * ROW + GAP;
+    let edited = !editor.live().is_identity() || editor.confirm || editor.cutting.is_some();
+    let reset = button(labels, scale, "Reset", Control::Reset, false).set(edited, false);
+    place(&mut widgets, vec![reset], MARGIN, y);
+    let done = button(labels, scale, "Done", Control::Done, false);
+    let left = width - MARGIN - done.width;
+    place(&mut widgets, vec![done], left, y);
+    let tabs = TABS
+        .map(|(tab, label)| button(labels, scale, label, Control::Tab(tab), editor.tool == tab));
+    row(&mut widgets, tabs.into(), center, y);
     widgets
 }
 
-/// The smallest logical window that fits the toolbar and the widest panel.
-pub(super) fn min_size(labels: &mut Labels, scale: f32) -> (i32, i32) {
-    let formats: f32 = FORMATS
-        .iter()
-        .map(|(_, label)| labels.width(label, scale) + 2.0 * INSET + GAP)
-        .sum();
-    let bar = [
-        "Crop", "Rotate", "Flip H", "Flip V", "Cutout", "Tone", "Resize", "Export",
-    ]
-    .iter()
-    .chain(&["Undo", "Redo", "Reset"])
-    .map(|label| labels.width(label, scale) + 2.0 * INSET + GAP)
-    .sum::<f32>();
-    let width = formats.max(bar) + 2.0 * (PAD + MARGIN);
-    (width.ceil() as i32, MIN_HEIGHT as i32)
+fn pills(labels: &mut Labels, scale: f32, list: &[&str]) -> f32 {
+    list.iter()
+        .map(|label| labels.width(label, scale) + 2.0 * INSET + GAP)
+        .sum()
+}
+
+/// The smallest logical window width that fits every row of the dock.
+pub(super) fn min_width(labels: &mut Labels, scale: f32) -> i32 {
+    let formats = pills(labels, scale, &FORMATS.map(|(_, label)| label));
+    let options = pills(
+        labels,
+        scale,
+        &["Lossless", "Lossy", "Metadata", "Save", "Overwrite"],
+    ) + SLIDER
+        + labels.width("100", scale)
+        + labels.width("000.0 KiB → 000.0 KiB", scale)
+        + 2.0 * (INSET + GAP);
+    let size = SCRUBBER + labels.width(SCALE_WIDEST, scale) + INSET + GAP;
+    let side = pills(labels, scale, &["Reset"]).max(pills(labels, scale, &["Done"]));
+    let tabs = pills(labels, scale, &TABS.map(|(_, label)| label)) + 2.0 * side;
+    (formats.max(options).max(size).max(tabs) + 2.0 * MARGIN).ceil() as i32
 }
 
 pub(super) enum Hit {
@@ -436,15 +477,19 @@ pub(super) fn hit(widgets: &[Widget], point: (f32, f32)) -> Hit {
 pub(super) fn crop_handle(rect: Rect, point: (f32, f32)) -> Option<(i8, i8)> {
     let (x, y, w, h) = rect;
     let edge = |p: f32, start: f32, size: f32| {
-        if (p - start).abs() <= HANDLE {
+        // Inside a small box the edges leave its middle third for moving it.
+        let inner = GRAB.min(size / 3.0);
+        let reach = |depth: f32| (-GRAB..=inner).contains(&depth);
+        let (near, far) = (p - start, start + size - p);
+        if reach(near) && (!reach(far) || near <= far) {
             -1
-        } else if (p - start - size).abs() <= HANDLE {
+        } else if reach(far) {
             1
         } else {
             0
         }
     };
-    let grown = (x - HANDLE, y - HANDLE, w + 2.0 * HANDLE, h + 2.0 * HANDLE);
+    let grown = (x - GRAB, y - GRAB, w + 2.0 * GRAB, h + 2.0 * GRAB);
     contains(grown, point).then(|| (edge(point.0, x, w), edge(point.1, y, h)))
 }
 
@@ -455,6 +500,11 @@ fn color(gray: u8, alpha: u8) -> Paint<'static> {
 }
 fn sk_rect((x, y, w, h): Rect, scale: f32) -> Option<SkRect> {
     SkRect::from_xywh(x * scale, y * scale, w * scale, h * scale)
+}
+fn square(canvas: &mut PixmapMut, rect: Rect, paint: &Paint, scale: f32) {
+    if let Some(rect) = sk_rect(rect, scale) {
+        canvas.fill_rect(rect, paint, Transform::identity(), None);
+    }
 }
 fn rounded((x, y, w, h): Rect, radius: f32, scale: f32) -> Option<Path> {
     let (x, y, w, h, r) = (x * scale, y * scale, w * scale, h * scale, radius * scale);
@@ -479,6 +529,12 @@ fn fill(canvas: &mut PixmapMut, rect: Rect, radius: f32, paint: &Paint, scale: f
         canvas.fill_path(&path, paint, FillRule::Winding, Transform::identity(), None);
     }
 }
+fn circle(canvas: &mut PixmapMut, (x, y): (f32, f32), radius: f32, paint: &Paint, scale: f32) {
+    if let Some(path) = PathBuilder::from_circle(x * scale, y * scale, radius * scale) {
+        canvas.fill_path(&path, paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+/// Draws `text` centered in `rect`.
 fn label(
     canvas: &mut PixmapMut,
     labels: &mut Labels,
@@ -486,17 +542,12 @@ fn label(
     rect: Rect,
     scale: f32,
     opacity: f32,
-    centered: bool,
 ) {
     let Some(pixmap) = labels.get(text, scale) else {
         return;
     };
     let (x, y, w, h) = rect;
-    let left = if centered {
-        x * scale + (w * scale - pixmap.width() as f32) / 2.0
-    } else {
-        (x + INSET / 2.0) * scale
-    };
+    let left = x * scale + (w * scale - pixmap.width() as f32) / 2.0;
     let top = y * scale + (h * scale - pixmap.height() as f32) / 2.0;
     let paint = PixmapPaint {
         opacity,
@@ -520,16 +571,22 @@ fn draw_widgets(
     scale: f32,
 ) {
     for widget in widgets {
-        let rect = widget.rect;
+        let rect @ (x, y, w, h) = widget.rect;
+        let hovered = hover.is_some() && hover == widget.control;
+        let (left, right, middle) = (x + 6.0, x + w - 6.0, y + h / 2.0);
         match &widget.look {
-            Look::Panel => fill(canvas, rect, 8.0, &color(20, 214), scale),
+            Look::Dock => {
+                square(canvas, rect, &color(28, 255), scale);
+                let divider = (x, y + 2.0 * PAD + 2.0 * ROW + GAP, w, 1.0);
+                square(canvas, divider, &color(255, 20), scale);
+            }
             Look::Button {
                 label: text,
                 on,
                 enabled,
+                dot,
             } => {
-                let hovered = *enabled && hover.is_some() && hover == widget.control;
-                let background = match (on, hovered) {
+                let background = match (on, hovered && *enabled) {
                     (true, _) => Some(64),
                     (false, true) => Some(34),
                     _ => None,
@@ -538,46 +595,67 @@ fn draw_widgets(
                     fill(canvas, rect, 5.0, &color(255, alpha), scale);
                 }
                 let opacity = if *enabled { 1.0 } else { 0.35 };
-                label(canvas, labels, text, rect, scale, opacity, true);
-            }
-            Look::Text(text) => label(canvas, labels, text, rect, scale, 0.75, false),
-            Look::Slider(fraction) => {
-                let (x, y, w, h) = rect;
-                let (left, right) = (x + 6.0, x + w - 6.0);
-                let knob = left + (right - left) * fraction.clamp(0.0, 1.0);
-                let middle = y + h / 2.0;
-                fill(
-                    canvas,
-                    (left, middle - 1.5, right - left, 3.0),
-                    1.5,
-                    &color(255, 60),
-                    scale,
-                );
-                fill(
-                    canvas,
-                    (left, middle - 1.5, knob - left, 3.0),
-                    1.5,
-                    &color(255, 200),
-                    scale,
-                );
-                let radius = if hover == widget.control { 6.0 } else { 5.0 };
-                if let Some(circle) =
-                    PathBuilder::from_circle(knob * scale, middle * scale, radius * scale)
-                {
-                    canvas.fill_path(
-                        &circle,
-                        &color(255, 255),
-                        FillRule::Winding,
-                        Transform::identity(),
-                        None,
+                label(canvas, labels, text, rect, scale, opacity);
+                if *dot {
+                    circle(
+                        canvas,
+                        (x + w / 2.0, y + h - 3.0),
+                        1.5,
+                        &color(255, 230),
+                        scale,
                     );
                 }
+            }
+            Look::Text(text) => label(canvas, labels, text, rect, scale, 0.75),
+            Look::Slider(fraction) => {
+                let knob = left + (right - left) * fraction.clamp(0.0, 1.0);
+                let track = (left, middle - 1.5, right - left, 3.0);
+                fill(canvas, track, 1.5, &color(255, 60), scale);
+                let done = (left, middle - 1.5, knob - left, 3.0);
+                fill(canvas, done, 1.5, &color(255, 200), scale);
+                let radius = if hovered { 6.0 } else { 5.0 };
+                circle(canvas, (knob, middle), radius, &color(255, 255), scale);
+            }
+            Look::Scrubber(fraction) => {
+                let fraction = fraction.clamp(0.0, 1.0);
+                let (low, high) = (fraction.min(0.5), fraction.max(0.5));
+                for tick in 0..=40 {
+                    let f = tick as f32 / 40.0;
+                    let length = match tick {
+                        20 => 14.0,
+                        _ if tick % 10 == 0 => 10.0,
+                        _ => 6.0,
+                    };
+                    let alpha = if low < high && (low..=high).contains(&f) {
+                        200
+                    } else {
+                        70
+                    };
+                    let line = (
+                        left + (right - left) * f - 0.5,
+                        middle - length / 2.0,
+                        1.0,
+                        length,
+                    );
+                    square(canvas, line, &color(255, alpha), scale);
+                }
+                let knob = left + (right - left) * fraction;
+                let width = if hovered { 3.0 } else { 2.0 };
+                let line = (knob - width / 2.0, y + 3.0, width, h - 6.0);
+                fill(canvas, line, 1.0, &color(255, 255), scale);
+            }
+            Look::Progress(fraction) => {
+                let track = (x, middle - 2.0, w, 4.0);
+                fill(canvas, track, 2.0, &color(255, 50), scale);
+                let done = (x, middle - 2.0, w * fraction.clamp(0.0, 1.0), 4.0);
+                fill(canvas, done, 2.0, &color(255, 220), scale);
             }
         }
     }
 }
 
-/// Dims outside the crop box and outlines it with handles.
+/// Dims outside the crop box and outlines it with a rule-of-thirds grid, corner brackets
+/// and edge bars.
 fn draw_crop(canvas: &mut PixmapMut, content: Rect, crop: Rect, scale: f32) {
     let (cx, cy, cw, ch) = content;
     let (x, y, w, h) = crop;
@@ -589,9 +667,12 @@ fn draw_crop(canvas: &mut PixmapMut, content: Rect, crop: Rect, scale: f32) {
         (x + w, y, cx + cw - x - w, h),
     ];
     for band in bands {
-        if let Some(rect) = sk_rect(band, scale) {
-            canvas.fill_rect(rect, &dim, Transform::identity(), None);
-        }
+        square(canvas, band, &dim, scale);
+    }
+    for third in [1.0, 2.0] {
+        let grid = color(255, 80);
+        square(canvas, (x + w * third / 3.0, y, 1.0, h), &grid, scale);
+        square(canvas, (x, y + h * third / 3.0, w, 1.0), &grid, scale);
     }
     if let Some(path) = sk_rect(crop, scale).map(PathBuilder::from_rect) {
         let stroke = Stroke {
@@ -606,16 +687,32 @@ fn draw_crop(canvas: &mut PixmapMut, content: Rect, crop: Rect, scale: f32) {
             None,
         );
     }
-    let size = 7.0;
-    for (hx, hy) in [0.0, 0.5, 1.0]
-        .iter()
-        .flat_map(|&fx| [0.0, 0.5, 1.0].map(|fy| (fx, fy)))
-        .filter(|&(fx, fy)| fx != 0.5 || fy != 0.5)
-    {
-        let rect = (x + w * hx - size / 2.0, y + h * hy - size / 2.0, size, size);
-        fill(canvas, rect, 1.5, &color(0, 120), scale);
-        let inner = (rect.0 + 1.0, rect.1 + 1.0, size - 2.0, size - 2.0);
-        fill(canvas, inner, 1.0, &color(255, 255), scale);
+    let (thick, arm) = (3.0, (w / 2.0).min(h / 2.0).min(18.0));
+    let between = |x0: f32, x1: f32, y0: f32, y1: f32| {
+        (x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs())
+    };
+    let white = color(255, 255);
+    for (fx, fy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        // Brackets stay inside the frame, which can touch the window edges.
+        let (cx, cy) = (x + w * fx, y + h * fy);
+        let (ix, iy) = (1.0 - 2.0 * fx, 1.0 - 2.0 * fy);
+        let along = between(cx, cx + ix * arm, cy, cy + iy * thick);
+        let down = between(cx, cx + ix * thick, cy, cy + iy * arm);
+        square(canvas, along, &white, scale);
+        square(canvas, down, &white, scale);
+    }
+    // Edge bars shrink to keep a gap from the brackets and vanish on tiny boxes.
+    let bar = |side: f32| (side - 2.0 * arm - 2.0 * 6.0).min(22.0);
+    let (across, upright) = (bar(w), bar(h));
+    if across >= 6.0 {
+        let left = x + (w - across) / 2.0;
+        square(canvas, (left, y, across, thick), &white, scale);
+        square(canvas, (left, y + h - thick, across, thick), &white, scale);
+    }
+    if upright >= 6.0 {
+        let top = y + (h - upright) / 2.0;
+        square(canvas, (x, top, thick, upright), &white, scale);
+        square(canvas, (x + w - thick, top, thick, upright), &white, scale);
     }
 }
 
@@ -623,32 +720,48 @@ fn draw_toast(canvas: &mut PixmapMut, labels: &mut Labels, text: &str, width: f3
     let w = labels.width(text, scale) + 2.0 * (INSET + PAD);
     let rect = ((width - w) / 2.0, MARGIN, w, ROW + PAD);
     fill(canvas, rect, 8.0, &color(20, 214), scale);
-    label(canvas, labels, text, rect, scale, 1.0, true);
+    label(canvas, labels, text, rect, scale, 1.0);
 }
 
-/// Draws `base` into the content area of `pin` with its HUD, crop box and toast on top.
-pub(super) fn compose(pin: &Pin, base: &Frame, labels: &mut Labels) -> Result<Arc<Frame>> {
-    let scale = pin.scale as f32;
-    let (bw, bh) = (pin.size.0 * pin.scale, pin.size.1 * pin.scale);
-    let mut pixels = Pixels::new(bw, bh)?;
-    let mut canvas = PixmapMut::from_bytes(&mut pixels.mapping, bw as u32, bh as u32)
-        .ok_or("invalid HUD size")?;
-    let (px, py, pw, ph) = pin.content_px();
-    let editor = pin.editor.as_deref().filter(|e| e.active);
-    if editor.is_some() {
-        let backdrop = color(22, 255);
-        let bands = [
-            (0, 0, bw, py),
-            (0, py + ph, bw, bh - py - ph),
-            (0, py, px, ph),
-            (px + pw, py, bw - px - pw, ph),
-        ];
-        for (x, y, w, h) in bands {
-            if let Some(rect) = SkRect::from_xywh(x as f32, y as f32, w as f32, h as f32) {
-                canvas.fill_rect(rect, &backdrop, Transform::identity(), None);
-            }
+/// Marks a buffer the compositor may still read, until it releases the buffer.
+pub(super) type Busy = Arc<AtomicBool>;
+/// Whether `buffer` belongs to an overlay cache rather than to its pin.
+pub(super) fn pooled(buffer: &wl_buffer::WlBuffer) -> bool {
+    buffer.data::<Busy>().is_some()
+}
+struct Slot {
+    pixels: Pixels,
+    buffer: wl_buffer::WlBuffer,
+    busy: Busy,
+}
+/// Buffer size, content area and edit mode a backdrop was drawn for.
+type Key = ((i32, i32), (i32, i32, i32, i32), bool);
+/// Overlay buffers reused across redraws and the scaled frame they start from.
+#[derive(Default)]
+pub(super) struct Cache {
+    backdrop: Option<(Arc<Frame>, Key, Pixmap)>,
+    slots: Vec<Slot>,
+}
+impl Cache {
+    fn clear_slots(&mut self) {
+        for slot in self.slots.drain(..) {
+            slot.buffer.destroy();
         }
     }
+}
+impl Drop for Cache {
+    fn drop(&mut self) {
+        self.clear_slots();
+    }
+}
+
+/// Draws `base` into the content area of a buffer, over the editor background in edit mode.
+fn backdrop(base: &Frame, ((bw, bh), content, editing): Key) -> Result<Pixmap> {
+    let mut canvas = Pixmap::new(bw as u32, bh as u32).ok_or("invalid HUD size")?;
+    if editing {
+        canvas.fill(Color::from_rgba8(22, 22, 22, 255));
+    }
+    let (px, py, pw, ph) = content;
     let map = base.map()?;
     let source = PixmapRef::from_bytes(&map, base.width as u32, base.height as u32)
         .ok_or("invalid frame size")?;
@@ -671,16 +784,64 @@ pub(super) fn compose(pin: &Pin, base: &Frame, labels: &mut Labels) -> Result<Ar
         py as f32,
     );
     canvas.draw_pixmap(0, 0, source, &paint, transform, None);
+    Ok(canvas)
+}
+
+/// Draws `base` into the content area of `pin` with the crop box over it and the dock below
+/// it in edit mode, or a toast on top otherwise, into a buffer the compositor released.
+pub(super) fn compose(
+    pin: &Pin,
+    cache: &mut Cache,
+    base: &Arc<Frame>,
+    labels: &mut Labels,
+    (shm, abgr): (&wl_shm::WlShm, bool),
+    qh: &QueueHandle<App>,
+) -> Result<wl_buffer::WlBuffer> {
+    let scale = pin.scale as f32;
+    let size @ (bw, bh) = (pin.size.0 * pin.scale, pin.size.1 * pin.scale);
+    let editor = pin.editor.as_deref().filter(|e| e.active);
+    let key = (size, pin.content_px(), editor.is_some());
+    if (cache.slots.first()).is_some_and(|s| (s.pixels.width, s.pixels.height) != size) {
+        cache.clear_slots();
+    }
+    // Pointer motion only moves the crop box and dock, so the scaled image is reused.
+    let backdrop = match &mut cache.backdrop {
+        Some((frame, k, pixmap)) if Arc::ptr_eq(frame, base) && *k == key => pixmap,
+        cached => &mut cached.insert((base.clone(), key, backdrop(base, key)?)).2,
+    };
+    let index = match cache
+        .slots
+        .iter()
+        .position(|s| !s.busy.load(Ordering::Relaxed))
+    {
+        Some(index) => index,
+        None => {
+            let pixels = Pixels::new(bw, bh)?;
+            let busy = Busy::default();
+            let buffer = wayland::buffer(shm, &pixels.file, size, abgr, qh, busy.clone());
+            cache.slots.push(Slot {
+                pixels,
+                buffer,
+                busy,
+            });
+            cache.slots.len() - 1
+        }
+    };
+    let slot = &mut cache.slots[index];
+    slot.pixels.mapping.copy_from_slice(backdrop.data());
+    let mut canvas = PixmapMut::from_bytes(&mut slot.pixels.mapping, bw as u32, bh as u32)
+        .ok_or("invalid HUD size")?;
     let window = (pin.size.0 as f32, pin.size.1 as f32);
+    let toast = pin.toast.as_ref().map(|(text, _)| text.as_str());
     if let Some(editor) = editor {
         if let Some(crop) = pin.crop_rect() {
             draw_crop(&mut canvas, pin.content_rect(), crop, scale);
         }
-        let widgets = layout(editor, labels, scale, window);
+        let widgets = layout(editor, toast, labels, scale, window);
         draw_widgets(&mut canvas, &widgets, editor.hover, labels, scale);
-    }
-    if let Some((text, _)) = &pin.toast {
+    } else if let Some(text) = toast {
         draw_toast(&mut canvas, labels, text, window.0, scale);
     }
-    pixels.freeze(false)
+    slot.busy.store(true, Ordering::Relaxed);
+    Ok(slot.buffer.clone())
 }

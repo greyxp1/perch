@@ -1,5 +1,5 @@
-use super::{App, Seat, Work, editor::Clip, worker::Worker};
-use crate::{Result, ipc, shm::Frame};
+use super::{App, Seat, Work, editor::Clip, hud, worker::Worker};
+use crate::{Result, ipc};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
@@ -9,7 +9,7 @@ use std::{
     io::Write,
     os::fd::{AsFd, OwnedFd},
     os::unix::fs::FileExt,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 use wayland_client::{
@@ -21,29 +21,37 @@ use wayland_client::{
     },
 };
 use wayland_protocols::{
+    wp::cursor_shape::v1::client::{
+        wp_cursor_shape_device_v1::{self, Shape},
+        wp_cursor_shape_manager_v1,
+    },
     wp::viewporter::client::{wp_viewport, wp_viewporter},
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
 use xkb::keysyms;
 use xkbcommon::xkb;
 
-impl Frame {
-    pub(super) fn buffer(
-        &self,
-        shm: &wl_shm::WlShm,
-        abgr: bool,
-        qh: &QueueHandle<App>,
-    ) -> wl_buffer::WlBuffer {
-        let format = if abgr {
-            wl_shm::Format::Abgr8888
-        } else {
-            wl_shm::Format::Argb8888
-        };
-        let pool = shm.create_pool(self.file.as_fd(), self.bytes() as i32, qh, ());
-        let buffer = pool.create_buffer(0, self.width, self.height, self.width * 4, format, qh, ());
-        pool.destroy();
-        buffer
-    }
+/// A buffer showing the pixels in `file`.
+pub(super) fn buffer<U: Send + Sync + 'static>(
+    shm: &wl_shm::WlShm,
+    file: &File,
+    (width, height): (i32, i32),
+    abgr: bool,
+    qh: &QueueHandle<App>,
+    data: U,
+) -> wl_buffer::WlBuffer
+where
+    App: Dispatch<wl_buffer::WlBuffer, U>,
+{
+    let format = if abgr {
+        wl_shm::Format::Abgr8888
+    } else {
+        wl_shm::Format::Argb8888
+    };
+    let pool = shm.create_pool(file.as_fd(), width * height * 4, qh, ());
+    let buffer = pool.create_buffer(0, width, height, width * 4, format, qh, data);
+    pool.destroy();
+    buffer
 }
 
 /// Implements `Dispatch` for `App` with a handler taking the state, proxy, event, user data and queue.
@@ -88,6 +96,15 @@ dispatch!(
                     state.wm_base = Some(registry.bind(name, 4, qh, ()))
                 }
                 "wp_viewporter" => state.viewporter = Some(registry.bind(name, 1, qh, ())),
+                "wp_cursor_shape_manager_v1" => {
+                    let manager: wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 =
+                        registry.bind(name, 1, qh, ());
+                    for seat in state.seats.values_mut() {
+                        seat.cursor =
+                            (seat.pointer.as_ref()).map(|p| manager.get_pointer(p, qh, ()));
+                    }
+                    state.cursor_shapes = Some(manager);
+                }
                 "wl_seat" if version >= 5 => {
                     let wl: wl_seat::WlSeat = registry.bind(name, 5, qh, name);
                     let data_device = (state.data_manager.as_ref())
@@ -109,6 +126,9 @@ dispatch!(
                             serial: 0,
                             data_device,
                             offer: None,
+                            cursor: None,
+                            enter: 0,
+                            shape: None,
                         },
                     );
                 }
@@ -124,6 +144,9 @@ dispatch!(
             },
             wl_registry::Event::GlobalRemove { name } => {
                 if let Some(seat) = state.seats.remove(&name) {
+                    if let Some(cursor) = seat.cursor {
+                        cursor.destroy();
+                    }
                     if let Some(pointer) = seat.pointer {
                         pointer.release();
                     }
@@ -197,9 +220,15 @@ dispatch!(wl_seat::WlSeat, u32, |state, _, event, name, qh| {
     {
         if capabilities.contains(wl_seat::Capability::Pointer) {
             if seat.pointer.is_none() {
-                seat.pointer = Some(seat.wl.get_pointer(qh, *name));
+                let pointer = seat.wl.get_pointer(qh, *name);
+                seat.cursor =
+                    (state.cursor_shapes.as_ref()).map(|m| m.get_pointer(&pointer, qh, ()));
+                seat.pointer = Some(pointer);
             }
         } else {
+            if let Some(cursor) = seat.cursor.take() {
+                cursor.destroy();
+            }
             if let Some(pointer) = seat.pointer.take() {
                 pointer.release();
             }
@@ -225,8 +254,15 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
     let Some(seat) = state.seats.get_mut(name) else {
         return;
     };
+    let moved = matches!(
+        event,
+        wl_pointer::Event::Enter { .. }
+            | wl_pointer::Event::Motion { .. }
+            | wl_pointer::Event::Button { .. }
+    );
     match event {
         wl_pointer::Event::Enter {
+            serial,
             surface,
             surface_x,
             surface_y,
@@ -234,9 +270,11 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
         } => {
             seat.pin = surface.data::<u64>().copied();
             seat.position = (surface_x, surface_y);
+            (seat.enter, seat.shape) = (serial, None);
         }
         wl_pointer::Event::Leave { .. } => {
             let pin = seat.pin.take();
+            seat.shape = None;
             seat.dragging = false;
             if let Some(id) = pin {
                 state.edit_leave(id);
@@ -306,6 +344,9 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
             }
         }
         _ => {}
+    }
+    if moved {
+        state.update_cursor(*name);
     }
 });
 dispatch!(wl_keyboard::WlKeyboard, u32, |state, _, event, name, qh| {
@@ -492,9 +533,38 @@ dispatch!(wl_surface::WlSurface, u64, |state, _, event, id, _| {
     }
 });
 delegate_noop!(App: ignore wl_buffer::WlBuffer);
+// Release is the only buffer event.
+dispatch!(wl_buffer::WlBuffer, hud::Busy, |_, _, _, busy, _| busy
+    .store(false, Ordering::Relaxed));
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(App: ignore wp_viewporter::WpViewporter);
 delegate_noop!(App: ignore wp_viewport::WpViewport);
+delegate_noop!(App: wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
+delegate_noop!(App: wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
+
+impl App {
+    /// Shows the cursor that fits the pointer position of seat `name`.
+    fn update_cursor(&mut self, name: u32) {
+        let Some(seat) = self.seats.get(&name).filter(|s| s.cursor.is_some()) else {
+            return;
+        };
+        let (Some(id), position) = (seat.pin, seat.position) else {
+            return;
+        };
+        let shape = if self.editing(id) {
+            self.edit_cursor(id, position)
+        } else {
+            Shape::Default
+        };
+        let seat = self.seats.get_mut(&name).unwrap();
+        if seat.shape != Some(shape)
+            && let Some(cursor) = &seat.cursor
+        {
+            cursor.set_shape(seat.enter, shape);
+            seat.shape = Some(shape);
+        }
+    }
+}
 
 pub fn run() -> Result<()> {
     image_extras::register();

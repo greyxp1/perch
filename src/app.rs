@@ -18,6 +18,10 @@ use wayland_client::{
     },
 };
 use wayland_protocols::{
+    wp::cursor_shape::v1::client::{
+        wp_cursor_shape_device_v1::{self, Shape},
+        wp_cursor_shape_manager_v1,
+    },
     wp::viewporter::client::{wp_viewport, wp_viewporter},
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
@@ -49,6 +53,11 @@ struct Seat {
     data_device: Option<wl_data_device::WlDataDevice>,
     /// The newest offer from other clients, kept only to destroy it once replaced.
     offer: Option<wl_data_offer::WlDataOffer>,
+    cursor: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+    /// The serial of the latest pointer enter, which setting the cursor needs.
+    enter: u32,
+    /// The cursor last set since then.
+    shape: Option<Shape>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Work {
@@ -88,9 +97,9 @@ struct Pin {
     /// The latest rendered frame, shown under the HUD and toast.
     base: Option<Arc<Frame>>,
     toast: Option<(String, Instant)>,
-    /// Whether the HUD or toast changed since the last commit, and when it may next redraw.
+    /// Whether the HUD or toast changed since the last commit.
     redraw: bool,
-    next_redraw: Instant,
+    hud: hud::Cache,
 }
 impl Pin {
     fn neighbor(&self, direction: isize) -> usize {
@@ -210,7 +219,7 @@ impl Drop for Pin {
         self.toplevel.destroy();
         self.xdg.destroy();
         self.surface.destroy();
-        if let Some(buffer) = self.buffer.take() {
+        if let Some(buffer) = self.buffer.take().filter(|b| !hud::pooled(b)) {
             buffer.destroy();
         }
     }
@@ -246,6 +255,7 @@ struct App {
     data_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     /// The selection Perch offers until another client replaces it.
     clipboard: Option<wl_data_source::WlDataSource>,
+    cursor_shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     labels: hud::Labels,
 }
 impl App {
@@ -320,7 +330,7 @@ impl App {
             base: None,
             toast: None,
             redraw: false,
-            next_redraw: Instant::now(),
+            hud: hud::Cache::default(),
         };
         pin.initial_size();
         pin.title();
@@ -588,24 +598,32 @@ impl App {
         let Some(base) = pin.base.clone() else {
             return;
         };
-        let frame = if pin.overlay() {
-            hud::compose(pin, &base, &mut self.labels).unwrap_or_else(|error| {
-                eprintln!("perch: {error}");
-                base
-            })
-        } else {
-            base
-        };
-        let buffer = frame.buffer(self.shm.as_ref().unwrap(), self.abgr, qh);
-        if let Some(old) = pin.buffer.replace(buffer.clone()) {
+        let shm = (self.shm.as_ref().unwrap(), self.abgr);
+        let overlay = pin.overlay().then(|| {
+            let mut cache = std::mem::take(&mut pin.hud);
+            let buffer = hud::compose(pin, &mut cache, &base, &mut self.labels, shm, qh);
+            pin.hud = cache;
+            buffer.inspect_err(|error| eprintln!("perch: {error}")).ok()
+        });
+        let buffer = overlay.flatten().unwrap_or_else(|| {
+            pin.hud = hud::Cache::default();
+            let size = (base.width, base.height);
+            wayland::buffer(shm.0, &base.file, size, shm.1, qh, ())
+        });
+        if let Some(old) = pin.buffer.replace(buffer.clone())
+            && !hud::pooled(&old)
+        {
             old.destroy();
         }
         pin.viewport.set_destination(pin.size.0, pin.size.1);
         pin.surface.attach(Some(&buffer), 0, 0);
-        pin.surface.damage_buffer(0, 0, frame.width, frame.height);
+        pin.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         pin.redraw = false;
-        // Pointer motion arrives far faster than displays refresh.
-        pin.next_redraw = Instant::now() + Duration::from_millis(8);
+        // Pointer motion arrives far faster than displays refresh, so overlays redraw once
+        // the compositor asks for the next frame.
+        if pin.overlay() && pin.callback.is_none() {
+            pin.arm_callback(id, qh);
+        }
     }
     fn present(
         &mut self,
@@ -679,14 +697,6 @@ impl App {
                 pin.redraw = true;
             }
         }
-        let redraws: Vec<_> = (self.pins.iter())
-            .filter(|(_, pin)| pin.redraw && pin.base.is_some() && pin.next_redraw <= now)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in redraws {
-            self.attach(id, qh);
-            self.pins[&id].surface.commit();
-        }
         let swap = !self.abgr;
         let worker = self.worker.as_ref().unwrap();
         for (&id, pending) in &mut self.pending {
@@ -709,7 +719,7 @@ impl App {
                 editor::schedule(id, pin, worker, swap);
                 continue;
             }
-            if pin.playing && !pin.visible && pin.callback.is_none() {
+            if pin.playing && !pin.visible && pin.callback.is_none() && !pin.redraw {
                 pin.arm_callback(id, qh);
                 pin.surface.commit();
             }
@@ -735,6 +745,22 @@ impl App {
                 }
             }
         }
+        // A pending frame callback redraws once it fires, at the display's refresh rate,
+        // with a 250 ms fallback if the compositor withholds callbacks while occluded.
+        let redraws: Vec<_> = (self.pins.iter())
+            .filter(|(_, pin)| {
+                pin.redraw
+                    && pin.base.is_some()
+                    && (pin.callback.as_ref()).is_none_or(|(_, armed)| {
+                        now.saturating_duration_since(*armed) >= Duration::from_millis(250)
+                    })
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in redraws {
+            self.attach(id, qh);
+            self.pins[&id].surface.commit();
+        }
         // Leave overdue repeats and frames pending while the worker finishes the current frame.
         let repeats = self
             .seats
@@ -750,12 +776,17 @@ impl App {
             })
             .map(|pin| pin.next_frame);
         let overlays = self.pins.values().flat_map(|pin| {
-            let redraw = (pin.redraw && pin.base.is_some()).then_some(pin.next_redraw);
-            redraw
-                .into_iter()
-                .chain(pin.toast.as_ref().map(|(_, until)| *until))
-                // Background removal reports progress through shared state.
-                .chain(pin.cutting().then(|| now + Duration::from_millis(200)))
+            let toast = pin.toast.as_ref().map(|(_, until)| *until);
+            // Background removal reports progress through shared state.
+            let cutting = pin.cutting().then(|| now + Duration::from_millis(200));
+            let stalled = (pin.redraw && pin.base.is_some())
+                .then(|| {
+                    pin.callback
+                        .as_ref()
+                        .map(|(_, armed)| *armed + Duration::from_millis(250))
+                })
+                .flatten();
+            toast.into_iter().chain(cutting).chain(stalled)
         });
         repeats
             .chain(frames)

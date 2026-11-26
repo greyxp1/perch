@@ -19,25 +19,39 @@ use tract_onnx::{prelude::*, tract_hir::infer::Factoid};
 /// BRIA RMBG-1.4, which tract runs about three times faster than its quantized variant.
 const URL: &str = "https://huggingface.co/briaai/RMBG-1.4/resolve/da1d078376e6691105a5530a374a010627fc60b5/onnx/model.onnx";
 const SHA256: &str = "8cafcf770b06757c4eaced21b1a88e57fd2b66de01b8045f35f01535ba742e0f";
-const BYTES: u64 = 176_153_355;
+pub const BYTES: u64 = 176_153_355;
 const NAME: &str = "rmbg-1.4.onnx";
 
-/// Returns the default model, downloading it into the cache first when missing and
-/// reporting the bytes received and expected.
-pub fn default_model(progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf> {
+fn model_dir() -> Result<PathBuf> {
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".cache")))
         .ok_or("cannot find a cache folder for the model")?;
-    let dir = cache.join("perch/models");
+    Ok(cache.join("perch/models"))
+}
+
+/// Only verified downloads are renamed into place.
+fn complete(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.len() == BYTES)
+}
+
+/// Returns the default model when it is already downloaded.
+pub fn cached_model() -> Result<Option<PathBuf>> {
+    let path = model_dir()?.join(NAME);
+    Ok(complete(&path).then_some(path))
+}
+
+/// Returns the default model, downloading it into the cache first when missing and
+/// reporting the bytes received and expected.
+pub fn default_model(progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf> {
+    let dir = model_dir()?;
     let path = dir.join(NAME);
     // Serialize in-process downloads so concurrent windows share one transfer.
     static DOWNLOAD_LOCK: Mutex<()> = Mutex::new(());
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     let _guard = DOWNLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // Only verified downloads are renamed into place.
-    if fs::metadata(&path).is_ok_and(|m| m.len() == BYTES) {
+    if complete(&path) {
         return Ok(path);
     }
     fs::create_dir_all(&dir)?;

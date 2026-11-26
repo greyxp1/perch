@@ -11,13 +11,17 @@ pub type Rect = (u32, u32, u32, u32);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct EditState {
-    /// Whether the background is removed, before every other edit.
-    pub cutout: bool,
+    /// The area of the unrotated source whose background is removed before every other
+    /// edit, leaving everything outside it transparent.
+    pub cutout: Option<Rect>,
     pub crop: Option<Rect>,
     /// Clockwise quarter turns, applied before the flips.
     pub turns: u8,
     pub flip_h: bool,
     pub flip_v: bool,
+    /// Clockwise rotation in tenths of a degree after the quarter turns and flips, zoomed
+    /// so the rotated image still fills the frame.
+    pub straighten: i16,
     /// Output size after cropping.
     pub resize: Option<(u32, u32)>,
     pub brightness: i8,
@@ -74,6 +78,8 @@ impl EditState {
                 (x, h - y - ch, cw, ch)
             }
         });
+        // A mirrored rotation turns the other way.
+        self.straighten = -self.straighten;
         if horizontal {
             self.flip_h = !self.flip_h;
         } else {
@@ -120,6 +126,9 @@ impl EditState {
         {
             return Err("the crop is outside the image".into());
         }
+        if self.straighten != 0 {
+            return self.render_straightened(raster, (x, y, w, h), size);
+        }
         // Resizing commutes with rotating and flipping, so the crop resizes in
         // source orientation and only the smaller result is reoriented.
         let (sx, sy, sw, sh) = self.unorient((x, y, w, h), source);
@@ -154,6 +163,141 @@ impl EditState {
             exif: raster.exif.clone(),
             xmp: raster.xmp.clone(),
         })
+    }
+
+    /// Renders the straightened `crop` at `size`. The area of the oriented image it covers is
+    /// first scaled close to the output scale, so the bilinear rotation neither aliases
+    /// nor blurs.
+    fn render_straightened(
+        &self,
+        raster: &Raster,
+        crop @ (x, y, w, h): Rect,
+        size: Option<(u32, u32)>,
+    ) -> Result<Raster> {
+        let frame = self.oriented((raster.width, raster.height));
+        let (tw, th) = size.unwrap_or((w, h));
+        let bounds @ (bx, by, bw, bh) = self.straightened_bounds(crop, frame);
+        let (sx, sy) = (f64::from(w) / f64::from(tw), f64::from(h) / f64::from(th));
+        let scale = (self.zoom(frame) / sx.min(sy)).min(1.0);
+        let side = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
+        let base = Self {
+            crop: Some(bounds),
+            straighten: 0,
+            ..*self
+        }
+        .render(raster, Some((side(bw), side(bh))))?;
+        let (width, height) = (base.width as usize, base.height as usize);
+        let (fx, fy) = (width as f64 / f64::from(bw), height as f64 / f64::from(bh));
+        let map = self.unstraighten(frame);
+        // The base pixel under the center of output pixel (ox, oy), an affine map of both.
+        let point = |ox: f64, oy: f64| {
+            let (qx, qy) = map(
+                f64::from(x) + (ox + 0.5) * sx,
+                f64::from(y) + (oy + 0.5) * sy,
+            );
+            (
+                (qx - f64::from(bx)) * fx - 0.5,
+                (qy - f64::from(by)) * fy - 0.5,
+            )
+        };
+        let (origin, right, down) = (point(0.0, 0.0), point(1.0, 0.0), point(0.0, 1.0));
+        let (du, dv) = (
+            (right.0 - origin.0, right.1 - origin.1),
+            (down.0 - origin.0, down.1 - origin.1),
+        );
+        let pixels = base.rgba.as_chunks::<4>().0;
+        let mut rgba = Vec::with_capacity(tw as usize * th as usize * 4);
+        for oy in 0..th {
+            let (u0, v0) = (
+                origin.0 + f64::from(oy) * dv.0,
+                origin.1 + f64::from(oy) * dv.1,
+            );
+            for ox in 0..tw {
+                // The zoom keeps samples inside the frame, so clamping only absorbs rounding.
+                let u = (u0 + f64::from(ox) * du.0).clamp(0.0, (width - 1) as f64);
+                let v = (v0 + f64::from(ox) * du.1).clamp(0.0, (height - 1) as f64);
+                let (x0, y0) = (u as usize, v as usize);
+                let (x1, y1) = ((x0 + 1).min(width - 1), (y0 + 1).min(height - 1));
+                let (fu, fv) = ((u - x0 as f64) as f32, (v - y0 as f64) as f32);
+                // Weighting colors by alpha keeps transparent pixels from darkening edges.
+                let mut sum = [0.0f32; 4];
+                for (index, weight) in [
+                    (y0 * width + x0, (1.0 - fu) * (1.0 - fv)),
+                    (y0 * width + x1, fu * (1.0 - fv)),
+                    (y1 * width + x0, (1.0 - fu) * fv),
+                    (y1 * width + x1, fu * fv),
+                ] {
+                    let p = pixels[index];
+                    let alpha = f32::from(p[3]) * weight;
+                    for (s, c) in sum.iter_mut().zip(&p[..3]) {
+                        *s += f32::from(*c) * alpha;
+                    }
+                    sum[3] += alpha;
+                }
+                let alpha = sum[3];
+                let pixel = if alpha > 0.0 {
+                    let [r, g, b, _] = sum.map(|c| (c / alpha).round() as u8);
+                    [r, g, b, alpha.round() as u8]
+                } else {
+                    [0; 4]
+                };
+                rgba.extend_from_slice(&pixel);
+            }
+        }
+        Ok(Raster {
+            width: tw,
+            height: th,
+            rgba,
+            ..base
+        })
+    }
+
+    /// How much the straightened image is enlarged so that it fills `frame`.
+    fn zoom(&self, (w, h): (u32, u32)) -> f64 {
+        let (sin, cos) = (f64::from(self.straighten) / 10.0).to_radians().sin_cos();
+        // The frame corners must stay inside the rotated image.
+        cos + sin.abs() * (f64::from(w) / f64::from(h)).max(f64::from(h) / f64::from(w))
+    }
+
+    /// Maps a point of the straightened `frame` back into the oriented image.
+    fn unstraighten(&self, frame: (u32, u32)) -> impl Fn(f64, f64) -> (f64, f64) {
+        let (sin, cos) = (f64::from(self.straighten) / 10.0).to_radians().sin_cos();
+        let zoom = self.zoom(frame);
+        let (cx, cy) = (f64::from(frame.0) / 2.0, f64::from(frame.1) / 2.0);
+        move |x, y| {
+            let (dx, dy) = ((x - cx) / zoom, (y - cy) / zoom);
+            (cx + dx * cos + dy * sin, cy - dx * sin + dy * cos)
+        }
+    }
+
+    /// The area of the oriented image that the straightened `rect` shows, with a pixel of
+    /// margin for interpolation.
+    fn straightened_bounds(&self, (x, y, w, h): Rect, frame: (u32, u32)) -> Rect {
+        let map = self.unstraighten(frame);
+        let (x0, y0, x1, y1) = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)]
+            .into_iter()
+            .map(|(px, py)| map(f64::from(px), f64::from(py)))
+            .fold(
+                (f64::MAX, f64::MAX, f64::MIN, f64::MIN),
+                |(x0, y0, x1, y1), (px, py)| (x0.min(px), y0.min(py), x1.max(px), y1.max(py)),
+            );
+        let low = |v: f64, end: u32| ((v.floor() - 1.0).max(0.0) as u32).min(end - 1);
+        let high = |v: f64, start: u32, end: u32| ((v.ceil() + 1.0) as u32).clamp(start + 1, end);
+        let (left, top) = (low(x0, frame.0), low(y0, frame.1));
+        let (right, bottom) = (high(x1, left, frame.0), high(y1, top, frame.1));
+        (left, top, right - left, bottom - top)
+    }
+
+    /// The area of the unrotated source of `size` that the crop keeps.
+    pub fn region(&self, size: (u32, u32)) -> Rect {
+        let frame = self.oriented(size);
+        let crop = self.crop.unwrap_or((0, 0, frame.0, frame.1));
+        let crop = if self.straighten == 0 {
+            crop
+        } else {
+            self.straightened_bounds(crop, frame)
+        };
+        self.unorient(crop, size)
     }
 
     /// Maps a rectangle of the result back into the unrotated source of `size`.
@@ -269,12 +413,6 @@ impl History {
         self.checkpoint();
         self.current = after;
         true
-    }
-    pub fn can_undo(&self) -> bool {
-        self.undo.iter().any(|s| *s != self.current)
-    }
-    pub fn can_redo(&self) -> bool {
-        self.redo.iter().any(|s| *s != self.current)
     }
     /// Steps back to the last different state, returning whether one existed.
     pub fn undo(&mut self) -> bool {

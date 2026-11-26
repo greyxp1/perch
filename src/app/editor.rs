@@ -2,8 +2,8 @@
 use super::{App, Pin, Work, hud, worker::Worker};
 use crate::{
     cutout,
-    document::Source,
-    edit::{EditState, History},
+    document::{Source, fit_zoom},
+    edit::{EditState, History, Rect},
     encode::{
         self, CompressOptions, ConvertOptions, Format, Raster,
         cli::{size, write},
@@ -11,6 +11,7 @@ use crate::{
     shm::{Frame, Pixels},
 };
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
@@ -19,34 +20,43 @@ use std::{
     time::{Duration, Instant},
 };
 use wayland_client::QueueHandle;
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 use xkbcommon::xkb::keysyms;
 
+/// A tab of the editor dock.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tool {
+    Adjust,
     Crop,
-    Tone,
-    Resize,
+    Cutout,
     Export,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Control {
-    Tool(Tool),
-    Rotate,
+    Tab(Tool),
+    /// A quarter turn, clockwise when set.
+    Rotate(bool),
     FlipH,
     FlipV,
-    Undo,
-    Redo,
-    Reset,
+    /// Selects the scale slider of the crop tab when set, or the straighten slider.
+    Scaling(bool),
+    Straighten,
+    /// The output size slider of the crop tab.
+    Scale,
+    /// Selects the tone adjustment the slider changes.
+    Param(usize),
+    Tone,
     Cutout,
-    Tone(usize),
-    Scale(u8),
-    Step(bool),
+    Download,
+    Cancel,
     Format(Option<Format>),
     Lossy(bool),
     Quality,
-    Keep(bool),
+    Keep,
     Save,
     Overwrite,
+    Reset,
+    Done,
 }
 /// Whether the export format offers lossy encoding.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,7 +87,9 @@ type Key = (EditState, Export);
 /// The format an export writes, which keeps a removed background when the source cannot.
 fn format((edit, export): Key, source: Option<Format>) -> Format {
     match export.format.or(source).unwrap_or(Format::Png) {
-        Format::Jpeg | Format::Bmp if edit.cutout && export.format.is_none() => Format::Png,
+        Format::Jpeg | Format::Bmp if edit.cutout.is_some() && export.format.is_none() => {
+            Format::Png
+        }
         format => format,
     }
 }
@@ -90,18 +102,21 @@ pub(super) struct Estimate {
 }
 #[derive(Clone, Copy)]
 enum Drag {
-    /// The slider with its track, and whether tone history still needs the pre-drag state.
+    /// The slider with its track, and whether history still needs the pre-drag state.
     Slider(Control, hud::Rect, bool),
-    /// The grabbed edges, or `None` for a new box, with the image point and box at the press.
-    Crop(Option<(i8, i8)>, (f64, f64), [f64; 4]),
+    /// The grabbed edges, or `None` for a new box, with the image point and box at the press
+    /// and the smallest box size.
+    Crop(Option<(i8, i8)>, (f64, f64), [f64; 4], (f64, f64)),
 }
+/// The smallest crop box side in logical pixels.
+const MIN_CROP: f64 = 16.0;
 
 /// The encoded source and its full-resolution pixels, loaded once by the first task needing them.
 pub(super) struct Doc {
     source: Arc<Source>,
     cell: OnceLock<Result<Original, String>>,
-    /// The original without its background, set once removal succeeds.
-    cutout: OnceLock<Raster>,
+    /// Alpha of each source area whose background was removed, row by row.
+    masks: Mutex<Vec<(Rect, Arc<Vec<u8>>)>>,
 }
 pub(super) struct Original {
     bytes: Vec<u8>,
@@ -128,14 +143,52 @@ impl Doc {
     fn loaded(&self) -> Option<&Original> {
         self.cell.get()?.as_ref().ok()
     }
-    /// The pixels `edit` starts from.
-    fn raster(&self, edit: &EditState) -> crate::Result<&Raster> {
-        if edit.cutout {
-            Ok(self.cutout.get().ok_or("the background is not removed")?)
-        } else {
-            Ok(&self.get()?.raster)
-        }
+    fn mask(&self, region: Rect) -> Option<Arc<Vec<u8>>> {
+        let masks = self.masks.lock().unwrap();
+        masks
+            .iter()
+            .find(|(r, _)| *r == region)
+            .map(|(_, m)| m.clone())
     }
+    /// The pixels `edit` starts from.
+    fn raster(&self, edit: &EditState) -> crate::Result<Cow<'_, Raster>> {
+        let original = &self.get()?.raster;
+        let Some(region @ (x, y, w, h)) = edit.cutout else {
+            return Ok(Cow::Borrowed(original));
+        };
+        let mask = self.mask(region).ok_or("the background is not removed")?;
+        let mut raster = original.clone();
+        let (x, w) = (x as usize, w as usize);
+        let width = raster.width as usize;
+        for (row, pixels) in raster.rgba.chunks_exact_mut(width * 4).enumerate() {
+            let inside = (y as usize..(y + h) as usize).contains(&row);
+            for (column, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                p[3] = if inside && (x..x + w).contains(&column) {
+                    mask[(row - y as usize) * w + column - x]
+                } else {
+                    0
+                };
+            }
+        }
+        Ok(Cow::Owned(raster))
+    }
+}
+
+/// The source pixels of `region` with their background removed, as alpha row by row.
+fn cut(doc: &Doc, region: Rect, model: &Path) -> crate::Result<Vec<u8>> {
+    let crop = EditState {
+        crop: Some(region),
+        ..EditState::default()
+    };
+    let mut raster = crop.render(&doc.get()?.raster, None)?;
+    cutout::Model::load(model)?.cut(&mut raster)?;
+    Ok(raster
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| p[3])
+        .collect())
 }
 
 type Cached = (EditState, (u32, u32), Raster);
@@ -146,7 +199,15 @@ pub(super) struct Editor {
     pub(super) size: (u32, u32),
     pub(super) history: History,
     pub(super) active: bool,
-    pub(super) tool: Option<Tool>,
+    pub(super) tool: Tool,
+    /// The tab to return to after cropping.
+    back: Tool,
+    /// The tone adjustment the slider changes.
+    pub(super) tone: usize,
+    /// Whether the crop tab slider scales rather than straightens.
+    pub(super) scaling: bool,
+    /// The slider last pressed and when, to reset it on a double click.
+    clicked: Option<(Control, Instant)>,
     /// Corners of the crop box in pixels of the rotated image while cropping.
     crop: [f64; 4],
     drag: Option<Drag>,
@@ -159,11 +220,98 @@ pub(super) struct Editor {
     cache: Arc<Mutex<Option<Cached>>>,
     /// Zoom, size, inspection and center to restore when leaving without edits.
     restore: (f64, (i32, i32), bool, (f64, f64)),
-    pub(super) min: (i32, i32),
+    /// Logical width the dock needs.
+    pub(super) min: i32,
+    /// Whether the model download waits for confirmation.
+    pub(super) confirm: bool,
     /// Download percent or `REMOVING` while the background is being removed.
-    cutting: Option<Arc<AtomicU32>>,
+    pub(super) cutting: Option<Arc<AtomicU32>>,
+    /// The progress last drawn.
+    seen: u32,
+}
+/// The resize of `state` to `percent` of its cropped size.
+fn scaled(state: &EditState, size: (u32, u32), percent: f64) -> Option<(u32, u32)> {
+    let (w, h) = state.cropped(size);
+    let side = |n: u32| ((f64::from(n) * percent / 100.0).round() as u32).max(1);
+    let resize = (side(w), side(h));
+    (resize != (w, h)).then_some(resize)
+}
+/// The scale percent at slider `fraction`, from 10% through 100% at the center to 200%.
+fn scale_percent(fraction: f32) -> f64 {
+    let f = f64::from(fraction);
+    match f {
+        // The center catches the pointer so the original size is easy to return to.
+        _ if (f - 0.5).abs() < 0.02 => 100.0,
+        _ if f < 0.5 => 10.0 + f * 180.0,
+        _ => f * 200.0,
+    }
+}
+/// The slider fraction showing scale `percent`.
+pub(super) fn scale_fraction(percent: f64) -> f32 {
+    let f = if percent < 100.0 {
+        (percent - 10.0) / 180.0
+    } else {
+        percent / 200.0
+    };
+    f.clamp(0.0, 1.0) as f32
+}
+pub(super) fn tone(state: &mut EditState, index: usize) -> &mut i8 {
+    match index {
+        0 => &mut state.brightness,
+        1 => &mut state.contrast,
+        _ => &mut state.saturation,
+    }
 }
 impl Editor {
+    pub(super) fn cropping(&self) -> bool {
+        self.tool == Tool::Crop
+    }
+    /// The crop box in whole pixels.
+    fn crop_box(&self) -> Rect {
+        let (w, h) = self.history.current.oriented(self.size);
+        let [x0, y0, x1, y1] = self.crop.map(|v| v.round() as u32);
+        let (x0, y0) = (x0.min(w.saturating_sub(1)), y0.min(h.saturating_sub(1)));
+        (
+            x0,
+            y0,
+            x1.saturating_sub(x0).max(1),
+            y1.saturating_sub(y0).max(1),
+        )
+    }
+    /// The edits with the open crop box applied.
+    pub(super) fn live(&self) -> EditState {
+        let mut state = self.history.current;
+        if self.cropping() {
+            state.set_crop(self.size, Some(self.crop_box()));
+        }
+        state
+    }
+    fn load_crop(&mut self) {
+        let (w, h) = self.image_size();
+        self.crop = self
+            .history
+            .current
+            .crop
+            .map_or([0.0, 0.0, w, h], |(x, y, cw, ch)| {
+                [x, y, x + cw, y + ch].map(f64::from)
+            });
+    }
+    /// Records the crop box as an edit.
+    fn commit_crop(&mut self) {
+        self.drag = None;
+        let (rect, size) = (self.crop_box(), self.size);
+        self.history.change(|s| s.set_crop(size, Some(rect)));
+    }
+    /// The status of a running background removal, with download progress.
+    pub(super) fn cut_status(&self) -> Option<(String, Option<f32>)> {
+        Some(match self.cutting.as_ref()?.load(Ordering::Relaxed) {
+            REMOVING => ("Removing background…".into(), None),
+            percent => (
+                format!("Downloading RMBG-1.4 {percent}%"),
+                Some(percent as f32 / 100.0),
+            ),
+        })
+    }
     fn key(&self) -> Key {
         (self.history.current, self.export)
     }
@@ -201,37 +349,25 @@ impl Editor {
                     after: Some(after),
                 }) => format!("{} → {}", size(*before), size(after.len())),
                 Ok(_) => "Already optimal".into(),
-                Err(error) if error.chars().count() > 48 => {
-                    format!("{}…", error.chars().take(47).collect::<String>())
+                // The dock leaves room for about this much.
+                Err(error) if error.chars().count() > 28 => {
+                    format!("{}…", error.chars().take(27).collect::<String>())
                 }
                 Err(error) => error.clone(),
             },
             _ => "…".into(),
         }
     }
-    fn scaled(&self, percent: u8) -> Option<(u32, u32)> {
-        let (w, h) = self.history.current.cropped(self.size);
-        let side = |n: u32| ((f64::from(n) * f64::from(percent) / 100.0).round() as u32).max(1);
-        (percent != 100).then(|| (side(w), side(h)))
-    }
-    /// The resize preset in effect.
-    pub(super) fn percent(&self) -> Option<u8> {
-        [75, 50, 25, 100]
-            .into_iter()
-            .find(|&p| self.scaled(p) == self.history.current.resize)
+    /// The output size as a percent of the cropped size, measured along its longer side.
+    pub(super) fn percent(&self) -> f64 {
+        let live = self.live();
+        let ((cw, ch), (ow, oh)) = (live.cropped(self.size), live.output(self.size));
+        let (from, to) = if cw >= ch { (cw, ow) } else { (ch, oh) };
+        f64::from(to) * 100.0 / f64::from(from)
     }
     fn image_size(&self) -> (f64, f64) {
         let (w, h) = self.history.current.oriented(self.size);
         (f64::from(w), f64::from(h))
-    }
-    fn end_drag(&mut self) {
-        // A click without dragging keeps the previous box.
-        if let Some(Drag::Crop(None, _, start)) = self.drag.take() {
-            let [x0, y0, x1, y1] = self.crop;
-            if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
-                self.crop = start;
-            }
-        }
     }
 }
 
@@ -242,17 +378,24 @@ impl Pin {
     pub(super) fn cutting(&self) -> bool {
         self.editor.as_ref().is_some_and(|e| e.cutting.is_some())
     }
+    /// Logical height of the dock below the image.
+    fn dock(&self) -> i32 {
+        if self.editing() { hud::DOCK } else { 0 }
+    }
     /// Size of what the pin shows, after edits.
     pub(super) fn content(&self) -> (u32, u32) {
         match self.editor.as_deref() {
-            Some(e) if e.tool == Some(Tool::Crop) => e.history.current.oriented(self.source.size),
+            Some(e) if e.cropping() => e.history.current.oriented(self.source.size),
             Some(e) => e.history.current.output(self.source.size),
             None => self.source.size,
         }
     }
-    /// Buffer pixels the content fills, centered in edit mode windows sized for the HUD.
+    /// Buffer pixels the content fills, centered above the dock in edit mode.
     pub(super) fn content_px(&self) -> (i32, i32, i32, i32) {
-        let (bw, bh) = (self.size.0 * self.scale, self.size.1 * self.scale);
+        let (bw, bh) = (
+            self.size.0 * self.scale,
+            (self.size.1 - self.dock()).max(1) * self.scale,
+        );
         if self.editor.is_none() {
             return (0, 0, bw, bh);
         }
@@ -274,10 +417,7 @@ impl Pin {
     }
     /// The crop box in window coordinates while cropping.
     pub(super) fn crop_rect(&self) -> Option<hud::Rect> {
-        let editor = self
-            .editor
-            .as_deref()
-            .filter(|e| e.tool == Some(Tool::Crop))?;
+        let editor = self.editor.as_deref().filter(|e| e.cropping())?;
         let (x, y, w, h) = self.content_rect();
         let (iw, ih) = editor.image_size();
         let [x0, y0, x1, y1] = editor.crop.map(|v| v as f32);
@@ -296,15 +436,29 @@ impl Pin {
             ((py - f64::from(y)) * ih / f64::from(h)).clamp(0.0, ih),
         )
     }
-    /// Sizes the window to fit the content, leaving room for the HUD in edit mode.
+    /// The smallest crop box in pixels of the rotated image.
+    fn crop_min(&self) -> (f64, f64) {
+        let (_, _, w, h) = self.content_rect();
+        let (iw, ih) = self
+            .editor
+            .as_deref()
+            .map_or((1.0, 1.0), Editor::image_size);
+        let side = |image: f64, shown: f32| (MIN_CROP * image / f64::from(shown)).clamp(1.0, image);
+        (side(iw, w), side(ih, h))
+    }
+    /// Sizes the window to fit the content, with the dock below it in edit mode.
     pub(super) fn fit_window(&mut self) {
-        self.zoom = self.fit();
+        let dock = self.dock();
+        self.zoom = fit_zoom(
+            self.content(),
+            (self.bounds.0, (self.bounds.1 - dock).max(1)),
+        );
         self.size_to_zoom();
         self.inspect = false;
         if let Some(editor) = self.editor.as_deref().filter(|e| e.active) {
-            self.size.0 = self.size.0.max(editor.min.0.min(self.bounds.0));
-            self.size.1 = self.size.1.max(editor.min.1.min(self.bounds.1));
+            self.size.0 = self.size.0.max(editor.min.min(self.bounds.0));
         }
+        self.size.1 += dock;
         self.resized();
     }
     fn resized(&mut self) {
@@ -315,12 +469,17 @@ impl Pin {
         }
         self.invalidate();
     }
-    /// Leaves edit mode, dropping the editor when nothing was edited.
+    /// Leaves edit mode, applying an open crop box and dropping the editor when nothing
+    /// was edited.
     fn exit_edit(&mut self) {
         let Some(editor) = self.editor.as_deref_mut() else {
             return;
         };
-        (editor.active, editor.tool, editor.drag, editor.hover) = (false, None, None, None);
+        if editor.cropping() {
+            editor.commit_crop();
+            editor.tool = editor.back;
+        }
+        (editor.active, editor.drag, editor.hover, editor.confirm) = (false, None, None, false);
         if editor.history.current.is_identity() {
             self.close_editor();
         } else {
@@ -337,72 +496,71 @@ impl Pin {
         self.redraw = true;
         self.resized();
     }
-    fn start_crop(&mut self) {
-        let Some(editor) = self.editor.as_deref_mut() else {
+    /// Switches tabs, applying the crop box when leaving the crop tab.
+    fn set_tab(&mut self, next: Tool) {
+        let Some(editor) = self.editor.as_deref_mut().filter(|e| e.tool != next) else {
             return;
         };
-        let (w, h) = editor.image_size();
-        editor.crop = editor
-            .history
-            .current
-            .crop
-            .map_or([0.0, 0.0, w, h], |(x, y, cw, ch)| {
-                [x, y, x + cw, y + ch].map(f64::from)
-            });
-        editor.tool = Some(Tool::Crop);
-        self.fit_window();
+        let cropping = editor.cropping();
+        if cropping {
+            editor.commit_crop();
+        } else {
+            editor.back = editor.tool;
+        }
+        if next == Tool::Crop {
+            editor.load_crop();
+            editor.scaling = false;
+        }
+        editor.confirm = false;
+        editor.tool = next;
+        if cropping || next == Tool::Crop {
+            self.fit_window();
+        }
+        self.redraw = true;
     }
-    /// Leaves the crop tool, applying the box when `commit` is set.
+    /// Leaves the crop tab for the previous one, applying the box when `commit` is set.
     fn end_crop(&mut self, commit: bool) {
-        let Some(editor) = self.editor.as_deref_mut() else {
+        let Some(editor) = self.editor.as_deref_mut().filter(|e| e.cropping()) else {
             return;
         };
-        editor.tool = None;
-        editor.end_drag();
-        if commit {
-            let (w, h) = editor.history.current.oriented(editor.size);
-            let [x0, y0, x1, y1] = editor.crop.map(|v| v.round() as u32);
-            let (x0, y0) = (x0.min(w.saturating_sub(1)), y0.min(h.saturating_sub(1)));
-            let rect = (
-                x0,
-                y0,
-                x1.saturating_sub(x0).max(1),
-                y1.saturating_sub(y0).max(1),
-            );
-            let size = editor.size;
-            editor.history.change(|s| s.set_crop(size, Some(rect)));
+        if !commit {
+            editor.drag = None;
+            editor.load_crop();
         }
-        self.fit_window();
+        let back = editor.back;
+        self.set_tab(back);
     }
-    /// Applies one undoable edit, first applying an open crop box.
+    /// Applies one undoable edit together with an open crop box.
     fn change(&mut self, edit: impl FnOnce(&mut EditState, (u32, u32))) {
-        if self
-            .editor
-            .as_ref()
-            .is_some_and(|e| e.tool == Some(Tool::Crop))
-        {
-            self.end_crop(true);
-        }
         let Some(editor) = self.editor.as_deref_mut() else {
             return;
         };
-        let size = editor.size;
-        if editor.history.change(|s| edit(s, size)) {
+        editor.drag = None;
+        let (size, cropping, rect) = (editor.size, editor.cropping(), editor.crop_box());
+        let changed = editor.history.change(|s| {
+            if cropping {
+                s.set_crop(size, Some(rect));
+            }
+            edit(s, size);
+        });
+        if cropping {
+            editor.load_crop();
+        }
+        if changed {
             self.fit_window();
         }
         self.redraw = true;
     }
     fn history(&mut self, step: fn(&mut History) -> bool) {
-        if self
-            .editor
-            .as_ref()
-            .is_some_and(|e| e.tool == Some(Tool::Crop))
-        {
-            self.end_crop(false);
+        let Some(editor) = self.editor.as_deref_mut() else {
+            return;
+        };
+        editor.drag = None;
+        let changed = step(&mut editor.history);
+        if editor.cropping() {
+            editor.load_crop();
         }
-        if let Some(editor) = self.editor.as_deref_mut()
-            && step(&mut editor.history)
-        {
+        if changed {
             self.fit_window();
         }
         self.redraw = true;
@@ -411,48 +569,31 @@ impl Pin {
         let Some(editor) = self.editor.as_deref_mut() else {
             return;
         };
-        let tool = editor.tool;
         match control {
-            Control::Tool(Tool::Crop) if tool == Some(Tool::Crop) => self.end_crop(true),
-            Control::Tool(Tool::Crop) => self.start_crop(),
-            Control::Tool(next) => {
-                if tool == Some(Tool::Crop) {
-                    self.end_crop(true);
-                }
-                let editor = self.editor.as_deref_mut().unwrap();
-                editor.tool = (tool != Some(next)).then_some(next);
-            }
-            Control::Rotate => self.change(|s, size| s.rotate(size, true)),
+            Control::Tab(Tool::Crop) if editor.cropping() => self.end_crop(true),
+            Control::Tab(tab) => self.set_tab(tab),
+            Control::Rotate(clockwise) => self.change(|s, size| s.rotate(size, clockwise)),
             Control::FlipH => self.change(|s, size| s.flip(size, true)),
             Control::FlipV => self.change(|s, size| s.flip(size, false)),
-            Control::Undo => self.history(History::undo),
-            Control::Redo => self.history(History::redo),
+            Control::Param(index) => editor.tone = index,
+            Control::Scaling(scaling) => editor.scaling = scaling,
+            Control::Cancel => editor.confirm = false,
             Control::Reset => {
-                editor.cutting = None;
+                (editor.cutting, editor.confirm) = (None, false);
                 self.history(History::reset);
             }
-            Control::Scale(percent) => {
-                let resize = editor.scaled(percent);
-                self.change(|s, _| s.resize = resize);
-            }
-            Control::Step(up) => {
-                let (cropped, output) = (
-                    editor.history.current.cropped(editor.size),
-                    editor.history.current.output(editor.size),
-                );
-                let percent = f64::from(output.0) * 100.0 / f64::from(cropped.0);
-                let step = (percent / 5.0).round() * 5.0 + if up { 5.0 } else { -5.0 };
-                let resize = editor.scaled(step.clamp(5.0, 200.0) as u8);
-                self.change(|s, _| s.resize = resize);
-            }
+            Control::Done => self.exit_edit(),
             Control::Format(format) => editor.export.format = format,
             Control::Lossy(lossy) => editor.export.lossy = lossy,
-            Control::Keep(keep) => editor.export.keep = keep,
-            Control::Tone(_)
+            Control::Keep => editor.export.keep = !editor.export.keep,
+            Control::Tone
+            | Control::Straighten
+            | Control::Scale
             | Control::Quality
+            | Control::Cutout
+            | Control::Download
             | Control::Save
-            | Control::Overwrite
-            | Control::Cutout => {}
+            | Control::Overwrite => {}
         }
         self.redraw = true;
     }
@@ -461,65 +602,106 @@ impl Pin {
         let Some(editor) = self.editor.as_deref_mut() else {
             return;
         };
-        let Some(Drag::Slider(control, (x, _, w, _), pending)) = &mut editor.drag else {
+        let Some(Drag::Slider(control, rect @ (x, _, w, _), pending)) = editor.drag else {
             return;
         };
-        let fraction = ((pointer - *x - 6.0) / (*w - 12.0)).clamp(0.0, 1.0);
-        match *control {
-            Control::Tone(index) => {
-                let mut state = editor.history.current;
-                *match index {
-                    0 => &mut state.brightness,
-                    1 => &mut state.contrast,
-                    _ => &mut state.saturation,
-                } = (fraction * 200.0 - 100.0).round() as i8;
-                if state != editor.history.current {
-                    // A drag is one undo step, recorded once it changes something.
-                    if std::mem::take(pending) {
-                        editor.history.checkpoint();
-                    }
-                    editor.history.current = state;
-                    self.invalidate();
+        let fraction = ((pointer - x - 6.0) / (w - 12.0)).clamp(0.0, 1.0);
+        if pending && control == Control::Straighten && editor.cropping() {
+            editor.commit_crop();
+        }
+        let current = editor.history.current;
+        let state = match control {
+            Control::Tone => {
+                let mut state = current;
+                *tone(&mut state, editor.tone) = (fraction * 200.0 - 100.0).round() as i8;
+                state
+            }
+            // Narrow center snap keeps fine horizon adjustments accessible.
+            Control::Straighten => EditState {
+                straighten: match fraction - 0.5 {
+                    offset if offset.abs() < 0.005 => 0,
+                    offset => (offset * 900.0).round() as i16,
+                },
+                ..current
+            },
+            // The resize records the crop box it is relative to. The crop preview shows
+            // neither, so it needs no new render.
+            Control::Scale => {
+                let live = editor.live();
+                let resize = scaled(&live, editor.size, scale_percent(fraction));
+                if resize == live.resize {
+                    current
+                } else {
+                    EditState { resize, ..live }
                 }
             }
-            Control::Quality => editor.export.quality = (1.0 + fraction * 99.0).round() as u8,
-            _ => {}
+            Control::Quality => {
+                editor.export.quality = (1.0 + fraction * 99.0).round() as u8;
+                current
+            }
+            _ => current,
+        };
+        if state != current {
+            // A drag is one undo step, recorded once it changes something.
+            if pending {
+                editor.history.checkpoint();
+                editor.drag = Some(Drag::Slider(control, rect, false));
+            }
+            editor.history.current = state;
+            if matches!(control, Control::Tone | Control::Straighten) {
+                self.invalidate();
+            }
         }
         self.redraw = true;
     }
 }
 
-/// Moves the crop box corners `start` as the pointer goes from `from` to `to`.
+/// The span from `from` toward `to`, at least `min` long and inside `0..=size`.
+fn span(from: f64, to: f64, min: f64, size: f64) -> (f64, f64) {
+    let (a, b) = if to >= from {
+        (from, to.max(from + min))
+    } else {
+        (to.min(from - min), from)
+    };
+    let shift = (-a).max(0.0) - (b - size).max(0.0);
+    ((a + shift).max(0.0), (b + shift).min(size))
+}
+
+/// Moves the crop box corners `start` as the pointer goes from `from` to `to`, keeping
+/// the box at least `min` in size.
 fn drag_crop(
     handle: Option<(i8, i8)>,
     from: (f64, f64),
     start: [f64; 4],
     to: (f64, f64),
     (w, h): (f64, f64),
+    min: (f64, f64),
 ) -> [f64; 4] {
     let [x0, y0, x1, y1] = start;
     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
     match handle {
-        None => [
-            from.0.min(to.0),
-            from.1.min(to.1),
-            from.0.max(to.0),
-            from.1.max(to.1),
-        ],
+        // A click or a small slip keeps the previous box.
+        None if dx.abs() < min.0 / 4.0 && dy.abs() < min.1 / 4.0 => start,
+        None => {
+            let (x0, x1) = span(from.0, to.0, min.0, w);
+            let (y0, y1) = span(from.1, to.1, min.1, h);
+            [x0, y0, x1, y1]
+        }
         Some((0, 0)) => {
             let (dx, dy) = (dx.clamp(-x0, w - x1), dy.clamp(-y0, h - y1));
             [x0 + dx, y0 + dy, x1 + dx, y1 + dy]
         }
         Some((hx, hy)) => {
+            // Edges stop short of the opposite one instead of crossing it.
             let mut rect = start;
             match hx {
-                -1 => rect[0] = (x0 + dx).clamp(0.0, x1 - 1.0),
-                1 => rect[2] = (x1 + dx).clamp(x0 + 1.0, w),
+                -1 => rect[0] = (x0 + dx).min(x1 - min.0).max(0.0),
+                1 => rect[2] = (x1 + dx).max(x0 + min.0).min(w),
                 _ => {}
             }
             match hy {
-                -1 => rect[1] = (y0 + dy).clamp(0.0, y1 - 1.0),
-                1 => rect[3] = (y1 + dy).clamp(y0 + 1.0, h),
+                -1 => rect[1] = (y0 + dy).min(y1 - min.1).max(0.0),
+                1 => rect[3] = (y1 + dy).max(y0 + min.1).min(h),
                 _ => {}
             }
             rect
@@ -534,20 +716,22 @@ pub(super) fn schedule(id: u64, pin: &mut Pin, worker: &Worker, swap: bool) {
     let Some(editor) = pin.editor.as_deref_mut() else {
         return;
     };
-    if let Some(progress) = &editor.cutting {
-        let text = match progress.load(Ordering::Relaxed) {
-            REMOVING => "Removing background…".into(),
-            percent => format!("Downloading model {percent}%"),
-        };
-        // The app polls while this runs, so the status outlives each poll but not the editor.
-        let changed = pin.toast.as_ref().is_none_or(|(t, _)| *t != text);
-        pin.toast = Some((text, Instant::now() + Duration::from_secs(1)));
-        pin.redraw |= changed;
+    // The app polls while removal runs, so the status shows in the dock or, outside edit
+    // mode, in a toast that outlives each poll but not the editor.
+    if let Some(progress) = editor.cutting.as_ref().map(|p| p.load(Ordering::Relaxed)) {
+        let changed = std::mem::replace(&mut editor.seen, progress) != progress;
+        if editor.active {
+            pin.redraw |= changed;
+        } else if let Some((text, _)) = editor.cut_status() {
+            let changed = pin.toast.as_ref().is_none_or(|(t, _)| *t != text);
+            pin.toast = Some((text, Instant::now() + Duration::from_secs(1)));
+            pin.redraw |= changed;
+        }
     }
     if render && !editor.previewing {
         let (doc, cache, serial) = (editor.doc.clone(), editor.cache.clone(), editor.serial);
         let mut edit = editor.history.current;
-        if editor.tool == Some(Tool::Crop) {
+        if editor.cropping() {
             (edit.crop, edit.resize) = (None, None);
         }
         let size = (w as u32, h as u32);
@@ -560,7 +744,7 @@ pub(super) fn schedule(id: u64, pin: &mut Pin, worker: &Worker, swap: bool) {
         pin.work = Work::Idle;
     }
     if editor.active
-        && editor.tool == Some(Tool::Export)
+        && editor.tool == Tool::Export
         && !editor.estimating
         && editor
             .estimate
@@ -603,7 +787,7 @@ fn preview(
         match &*cache {
             Some((g, s, raster)) if (*g, *s) == (geometry, size) => raster.clone(),
             _ => {
-                let raster = geometry.render(doc.raster(&edit)?, Some(size))?;
+                let raster = geometry.render(&*doc.raster(&edit)?, Some(size))?;
                 *cache = Some((geometry, size, raster.clone()));
                 raster
             }
@@ -637,7 +821,7 @@ fn encode_with(doc: &Doc, (edit, export): Key) -> crate::Result<Option<Vec<u8>>>
         background: [255; 3],
         keep_metadata: export.keep,
     };
-    encode::convert(edit.apply(doc.raster(&edit)?)?, &options).map(Some)
+    encode::convert(edit.apply(&*doc.raster(&edit)?)?, &options).map(Some)
 }
 
 struct Saved {
@@ -801,7 +985,7 @@ enum Snapshot {
 }
 fn clipboard_png(snapshot: Snapshot) -> crate::Result<Vec<u8>> {
     let mut raster = match snapshot {
-        Snapshot::Edited(doc, edit) => edit.apply(doc.raster(&edit)?)?,
+        Snapshot::Edited(doc, edit) => edit.apply(&*doc.raster(&edit)?)?,
         Snapshot::Source(source) => Raster::load(&source.read()?, source.path())?,
     };
     // Paste targets often ignore profiles, so the clipboard holds plain sRGB without
@@ -824,7 +1008,7 @@ impl App {
         if pin.work == Work::Loading || pin.request.is_some() {
             return;
         }
-        let min = hud::min_size(&mut self.labels, pin.scale as f32);
+        let min = hud::min_width(&mut self.labels, pin.scale as f32);
         match pin.editor.as_deref_mut() {
             Some(editor) if editor.active => return pin.exit_edit(),
             Some(editor) => (editor.active, editor.min) = (true, min),
@@ -834,12 +1018,16 @@ impl App {
                     doc: Arc::new(Doc {
                         source: pin.source.clone(),
                         cell: OnceLock::new(),
-                        cutout: OnceLock::new(),
+                        masks: Mutex::default(),
                     }),
                     size: pin.source.size,
                     history: History::default(),
                     active: true,
-                    tool: None,
+                    tool: Tool::Adjust,
+                    back: Tool::Adjust,
+                    tone: 0,
+                    scaling: false,
+                    clicked: None,
                     crop: [0.0; 4],
                     drag: None,
                     hover: None,
@@ -850,7 +1038,9 @@ impl App {
                     cache: Arc::default(),
                     restore: (pin.zoom, pin.size, pin.inspect, pin.center),
                     min,
+                    confirm: false,
                     cutting: None,
+                    seen: REMOVING,
                 }));
                 pin.playing = false;
             }
@@ -860,52 +1050,41 @@ impl App {
     }
     /// Handles a key in edit mode, returning whether it was an editing key.
     pub(super) fn edit_key(&mut self, id: u64, key: u32, shift: bool) -> bool {
-        let Some(pin) = self.pins.get_mut(&id) else {
+        let Some(pin) = self.pins.get(&id) else {
             return false;
         };
-        let cropping = pin
-            .editor
-            .as_ref()
-            .is_some_and(|e| e.tool == Some(Tool::Crop));
+        let Some(editor) = pin.editor.as_deref() else {
+            return false;
+        };
+        let (cropping, confirm) = (
+            editor.cropping(),
+            editor.confirm && editor.tool == Tool::Cutout && pin.toast.is_none(),
+        );
         let control = match key {
-            keysyms::KEY_c => Control::Tool(Tool::Crop),
-            keysyms::KEY_r if !shift => Control::Rotate,
-            keysyms::KEY_r => {
-                pin.change(|s, size| s.rotate(size, false));
-                return true;
-            }
+            keysyms::KEY_c | keysyms::KEY_z => Control::Tab(Tool::Crop),
+            keysyms::KEY_r => Control::Rotate(!shift),
             keysyms::KEY_h => Control::FlipH,
             keysyms::KEY_v => Control::FlipV,
-            keysyms::KEY_t => Control::Tool(Tool::Tone),
-            keysyms::KEY_z => Control::Tool(Tool::Resize),
-            keysyms::KEY_x => Control::Tool(Tool::Export),
+            keysyms::KEY_t => Control::Tab(Tool::Adjust),
+            keysyms::KEY_x => Control::Tab(Tool::Export),
             keysyms::KEY_b => Control::Cutout,
-            keysyms::KEY_Return | keysyms::KEY_KP_Enter if cropping => {
-                pin.end_crop(true);
-                return true;
-            }
+            keysyms::KEY_Return | keysyms::KEY_KP_Enter if confirm => Control::Download,
+            keysyms::KEY_Return | keysyms::KEY_KP_Enter if cropping => Control::Tab(Tool::Crop),
             keysyms::KEY_Escape => {
-                let editor = pin.editor.as_deref_mut().unwrap();
-                if cropping {
-                    pin.end_crop(false);
-                } else if editor.tool.is_some() {
-                    editor.tool = None;
-                    pin.redraw = true;
-                } else {
-                    pin.exit_edit();
-                }
+                self.edit_back(id);
                 return true;
             }
             _ => return false,
         };
-        pin.control(control);
+        self.control(id, control);
         true
     }
     pub(super) fn control(&mut self, id: u64, control: Control) {
         match control {
             Control::Save => self.save(id, false),
             Control::Overwrite => self.save(id, true),
-            Control::Cutout => self.cutout(id),
+            Control::Cutout => self.cutout(id, false),
+            Control::Download => self.cutout(id, true),
             _ => {
                 if let Some(pin) = self.pins.get_mut(&id) {
                     pin.control(control);
@@ -922,14 +1101,16 @@ impl App {
         let pin = self.pins.get(&id)?;
         let editor = pin.editor.as_deref().filter(|e| e.active)?;
         let window = (pin.size.0 as f32, pin.size.1 as f32);
+        let toast = pin.toast.as_ref().map(|(text, _)| text.as_str());
         Some(hud::layout(
             editor,
+            toast,
             &mut self.labels,
             pin.scale as f32,
             window,
         ))
     }
-    /// Handles a left press in edit mode, returning whether the HUD or crop box took it.
+    /// Handles a left press in edit mode, returning whether the dock or crop box took it.
     pub(super) fn edit_press(&mut self, id: u64, position: (f64, f64)) -> bool {
         let Some(widgets) = self.widgets(id) else {
             return false;
@@ -938,25 +1119,47 @@ impl App {
         let hit = hud::hit(&widgets, point);
         let pin = self.pins.get_mut(&id).unwrap();
         match hit {
-            hud::Hit::Control(control @ (Control::Tone(_) | Control::Quality), rect) => {
+            hud::Hit::Control(
+                control @ (Control::Tone | Control::Straighten | Control::Scale | Control::Quality),
+                rect,
+            ) => {
                 let editor = pin.editor.as_deref_mut().unwrap();
-                editor.drag = Some(Drag::Slider(control, rect, true));
-                pin.slide(point.0);
+                let now = Instant::now();
+                let last = editor.clicked.replace((control, now));
+                let double = control != Control::Quality
+                    && last.is_some_and(|(c, last)| {
+                        c == control && now - last < Duration::from_millis(400)
+                    });
+                if double {
+                    editor.clicked = None;
+                    let index = editor.tone;
+                    match control {
+                        Control::Tone => pin.change(|s, _| *tone(s, index) = 0),
+                        Control::Straighten => pin.change(|s, _| s.straighten = 0),
+                        _ => pin.change(|s, _| s.resize = None),
+                    }
+                } else {
+                    editor.drag = Some(Drag::Slider(control, rect, true));
+                    pin.slide(point.0);
+                }
             }
             hud::Hit::Control(control, _) => self.control(id, control),
-            hud::Hit::Panel => {}
+            // Empty dock space moves the window like the image does.
+            hud::Hit::Panel => return false,
             hud::Hit::None => {
-                let crop = pin.crop_rect();
-                let image = pin.image_point(position);
-                let editor = pin.editor.as_deref_mut().unwrap();
-                let Some(crop) = crop else {
+                let Some(crop) = pin.crop_rect() else {
                     return false;
                 };
                 let handle = hud::crop_handle(crop, point);
-                editor.drag = Some(Drag::Crop(handle, image, editor.crop));
-                if handle.is_none() {
-                    editor.crop = [image.0, image.1, image.0, image.1];
+                let (cx, cy, cw, ch) = pin.content_rect();
+                if handle.is_none()
+                    && (point.0 < cx || point.0 > cx + cw || point.1 < cy || point.1 > cy + ch)
+                {
+                    return false;
                 }
+                let (image, min) = (pin.image_point(position), pin.crop_min());
+                let editor = pin.editor.as_deref_mut().unwrap();
+                editor.drag = Some(Drag::Crop(handle, image, editor.crop, min));
                 pin.redraw = true;
             }
         }
@@ -981,8 +1184,8 @@ impl App {
         let editor = pin.editor.as_deref_mut().unwrap();
         match editor.drag {
             Some(Drag::Slider(..)) => pin.slide(point.0),
-            Some(Drag::Crop(handle, from, start)) => {
-                editor.crop = drag_crop(handle, from, start, image, editor.image_size());
+            Some(Drag::Crop(handle, from, start, min)) => {
+                editor.crop = drag_crop(handle, from, start, image, editor.image_size(), min);
                 pin.redraw = true;
             }
             None => {}
@@ -992,7 +1195,7 @@ impl App {
         let Some(editor) = self.pins.get_mut(&id).and_then(|p| p.editor.as_deref_mut()) else {
             return;
         };
-        editor.end_drag();
+        editor.drag = None;
         self.pins.get_mut(&id).unwrap().redraw = true;
     }
     pub(super) fn edit_leave(&mut self, id: u64) {
@@ -1003,19 +1206,50 @@ impl App {
             pin.redraw = true;
         }
     }
-    /// Cancels cropping or leaves edit mode.
+    /// The pointer shape at `position` in edit mode.
+    pub(super) fn edit_cursor(&mut self, id: u64, position: (f64, f64)) -> Shape {
+        let Some(widgets) = self.widgets(id) else {
+            return Shape::Default;
+        };
+        let pin = &self.pins[&id];
+        let point = (position.0 as f32, position.1 as f32);
+        let (handle, held) = match pin.editor.as_deref().and_then(|e| e.drag) {
+            Some(Drag::Slider(..)) => return Shape::EwResize,
+            Some(Drag::Crop(None, ..)) => return Shape::Crosshair,
+            Some(Drag::Crop(handle, ..)) => (handle, true),
+            None => match hud::hit(&widgets, point) {
+                hud::Hit::Control(
+                    Control::Tone | Control::Straighten | Control::Scale | Control::Quality,
+                    _,
+                ) => return Shape::EwResize,
+                hud::Hit::Control(..) => return Shape::Pointer,
+                hud::Hit::Panel => return Shape::Default,
+                hud::Hit::None => match pin.crop_rect() {
+                    Some(crop) => (hud::crop_handle(crop, point), false),
+                    None => return Shape::Default,
+                },
+            },
+        };
+        match handle {
+            Some((0, 0)) if held => Shape::Grabbing,
+            Some((0, 0)) => Shape::Grab,
+            Some((-1, -1) | (1, 1)) => Shape::NwseResize,
+            Some((-1, 1) | (1, -1)) => Shape::NeswResize,
+            Some((_, 0)) => Shape::EwResize,
+            Some(_) => Shape::NsResize,
+            None if hud::contains(pin.content_rect(), point) => Shape::Crosshair,
+            None => Shape::Default,
+        }
+    }
+    /// Cancels the download prompt or cropping, or leaves edit mode.
     pub(super) fn edit_back(&mut self, id: u64) {
         let Some(pin) = self.pins.get_mut(&id) else {
             return;
         };
-        if pin
-            .editor
-            .as_ref()
-            .is_some_and(|e| e.tool == Some(Tool::Crop))
-        {
-            pin.end_crop(false);
-        } else {
-            pin.exit_edit();
+        match pin.editor.as_deref() {
+            Some(e) if e.confirm => pin.control(Control::Cancel),
+            Some(e) if e.cropping() => pin.end_crop(false),
+            _ => pin.exit_edit(),
         }
     }
     fn previewed(
@@ -1097,42 +1331,73 @@ impl App {
             self.toast(id, "cannot start saving".into());
         }
     }
-    /// Removes the background, downloading the model on first use, or toggles a removed one.
-    fn cutout(&mut self, id: u64) {
+    /// Removes the background of the cropped area or toggles a removed one. A model that is
+    /// not downloaded yet waits for `confirmed`.
+    fn cutout(&mut self, id: u64, confirmed: bool) {
         let Some(pin) = self.pins.get_mut(&id) else {
             return;
         };
+        pin.set_tab(Tool::Cutout);
         let Some(editor) = pin.editor.as_deref_mut().filter(|e| e.cutting.is_none()) else {
             return;
         };
-        if editor.history.current.cutout || editor.doc.cutout.get().is_some() {
-            return pin.change(|s, _| s.cutout = !s.cutout);
+        (editor.confirm, pin.redraw) = (false, true);
+        if editor.history.current.cutout.is_some() {
+            return pin.change(|s, _| s.cutout = None);
         }
+        let region = editor.history.current.region(editor.size);
+        if editor.doc.mask(region).is_some() {
+            return pin.change(|s, _| s.cutout = Some(region));
+        }
+        let cached = if confirmed {
+            None
+        } else {
+            match cutout::cached_model() {
+                Ok(Some(path)) => Some(path),
+                Ok(None) => {
+                    editor.confirm = true;
+                    return;
+                }
+                Err(error) => return self.toast(id, error.to_string()),
+            }
+        };
         let (doc, serial) = (editor.doc.clone(), editor.serial);
         let progress = Arc::new(AtomicU32::new(REMOVING));
         editor.cutting = Some(progress.clone());
         let token = progress.clone();
         let spawned = self.worker.as_ref().unwrap().spawn(move || {
             let result = (|| -> crate::Result<()> {
-                let mut raster = doc.get()?.raster.clone();
-                let model = cutout::default_model(&mut |done, total| {
-                    let percent = (done * 100 / total.max(1)).min(99) as u32;
-                    progress.store(percent, Ordering::Relaxed);
-                })?;
+                doc.get()?;
+                let model = match cached {
+                    Some(path) => path,
+                    None => cutout::default_model(&mut |done, total| {
+                        let percent = (done * 100 / total.max(1)).min(99) as u32;
+                        progress.store(percent, Ordering::Relaxed);
+                    })?,
+                };
                 progress.store(REMOVING, Ordering::Relaxed);
-                cutout::Model::load(&model)?.cut(&mut raster)?;
-                let _ = doc.cutout.set(raster);
+                let mask = cut(&doc, region, &model)?;
+                doc.masks.lock().unwrap().push((region, Arc::new(mask)));
                 Ok(())
             })()
             .map_err(|e| e.to_string());
-            Box::new(move |app: &mut App, _: &QueueHandle<App>| app.cut(id, serial, &token, result))
+            Box::new(move |app: &mut App, _: &QueueHandle<App>| {
+                app.cut(id, serial, &token, region, result)
+            })
         });
         if !spawned {
             editor.cutting = None;
             self.toast(id, "cannot start removing the background".into());
         }
     }
-    fn cut(&mut self, id: u64, serial: u64, token: &Arc<AtomicU32>, result: Result<(), String>) {
+    fn cut(
+        &mut self,
+        id: u64,
+        serial: u64,
+        token: &Arc<AtomicU32>,
+        region: Rect,
+        result: Result<(), String>,
+    ) {
         let Some(pin) = self.pins.get_mut(&id) else {
             return;
         };
@@ -1146,7 +1411,7 @@ impl App {
         (pin.toast, pin.redraw) = (None, true);
         match result {
             // A pin that left edit mode meanwhile keeps the result for the next toggle.
-            Ok(()) if active => pin.change(|s, _| s.cutout = true),
+            Ok(()) if active => pin.change(|s, _| s.cutout = Some(region)),
             Ok(()) => {}
             Err(error) => self.toast(id, error),
         }
