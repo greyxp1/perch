@@ -23,6 +23,7 @@ macro_rules! handle {
 
 mod app;
 mod color;
+mod cutout;
 mod decode;
 mod document;
 mod edit;
@@ -41,9 +42,11 @@ Usage: perch IMAGE...
        perch --daemon
        perch convert IMAGE... --to FORMAT [OPTIONS]
        perch compress IMAGE... [OPTIONS]
+       perch cutout IMAGE... [OPTIONS]
 
-Opens images in the running daemon, or converts and compresses them without it.
-Run perch convert --help or perch compress --help for their options.
+Opens images in the running daemon, or converts, compresses and cuts them out
+without it. Run perch convert --help, perch compress --help or perch cutout --help
+for their options.
 ";
 
 fn fd_path(file: &impl AsRawFd) -> String {
@@ -58,7 +61,9 @@ fn main() -> ExitCode {
             print!("{HELP}");
             Ok(())
         }
-        Some(command @ ("convert" | "compress")) => encode::cli::run(command, &args[1..]),
+        Some(command @ ("convert" | "compress" | "cutout")) => {
+            encode::cli::run(command, &args[1..])
+        }
         _ => ipc::run_client(&args),
     };
     match result {

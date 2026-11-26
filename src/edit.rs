@@ -11,6 +11,8 @@ pub type Rect = (u32, u32, u32, u32);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct EditState {
+    /// Whether the background is removed, before every other edit.
+    pub cutout: bool,
     pub crop: Option<Rect>,
     /// Clockwise quarter turns, applied before the flips.
     pub turns: u8,

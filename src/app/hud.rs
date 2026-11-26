@@ -212,6 +212,13 @@ fn toolbar(editor: &Editor, labels: &mut Labels, scale: f32) -> Vec<Item> {
         button(
             labels,
             scale,
+            "Cutout",
+            Control::Cutout,
+            history.current.cutout,
+        ),
+        button(
+            labels,
+            scale,
             "Tone",
             Control::Tool(Tool::Tone),
             tool == Some(Tool::Tone),
@@ -398,10 +405,10 @@ pub(super) fn min_size(labels: &mut Labels, scale: f32) -> (i32, i32) {
         .map(|(_, label)| labels.width(label, scale) + 2.0 * INSET + GAP)
         .sum();
     let bar = [
-        "Crop", "Rotate", "Flip H", "Flip V", "Tone", "Resize", "Export", "Undo",
+        "Crop", "Rotate", "Flip H", "Flip V", "Cutout", "Tone", "Resize", "Export",
     ]
     .iter()
-    .chain(&["Redo", "Reset"])
+    .chain(&["Undo", "Redo", "Reset"])
     .map(|label| labels.width(label, scale) + 2.0 * INSET + GAP)
     .sum::<f32>();
     let width = formats.max(bar) + 2.0 * (PAD + MARGIN);

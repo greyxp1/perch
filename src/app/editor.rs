@@ -1,6 +1,7 @@
 //! Edit mode of a pin: tools, background previews, size estimates, saving and copying.
 use super::{App, Pin, Work, hud, worker::Worker};
 use crate::{
+    cutout,
     document::Source,
     edit::{EditState, History},
     encode::{
@@ -11,7 +12,10 @@ use crate::{
 };
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, OnceLock},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 use wayland_client::QueueHandle;
@@ -33,6 +37,7 @@ pub(super) enum Control {
     Undo,
     Redo,
     Reset,
+    Cutout,
     Tone(usize),
     Scale(u8),
     Step(bool),
@@ -69,6 +74,15 @@ impl Default for Export {
     }
 }
 type Key = (EditState, Export);
+/// The format an export writes, which keeps a removed background when the source cannot.
+fn format((edit, export): Key, source: Option<Format>) -> Format {
+    match export.format.or(source).unwrap_or(Format::Png) {
+        Format::Jpeg | Format::Bmp if edit.cutout && export.format.is_none() => Format::Png,
+        format => format,
+    }
+}
+/// Progress of a background removal while it runs the model rather than downloading it.
+const REMOVING: u32 = u32::MAX;
 pub(super) struct Estimate {
     before: usize,
     /// `None` when compressing would not shrink the source.
@@ -86,6 +100,8 @@ enum Drag {
 pub(super) struct Doc {
     source: Arc<Source>,
     cell: OnceLock<Result<Original, String>>,
+    /// The original without its background, set once removal succeeds.
+    cutout: OnceLock<Raster>,
 }
 pub(super) struct Original {
     bytes: Vec<u8>,
@@ -112,6 +128,14 @@ impl Doc {
     fn loaded(&self) -> Option<&Original> {
         self.cell.get()?.as_ref().ok()
     }
+    /// The pixels `edit` starts from.
+    fn raster(&self, edit: &EditState) -> crate::Result<&Raster> {
+        if edit.cutout {
+            Ok(self.cutout.get().ok_or("the background is not removed")?)
+        } else {
+            Ok(&self.get()?.raster)
+        }
+    }
 }
 
 type Cached = (EditState, (u32, u32), Raster);
@@ -136,6 +160,8 @@ pub(super) struct Editor {
     /// Zoom, size, inspection and center to restore when leaving without edits.
     restore: (f64, (i32, i32), bool, (f64, f64)),
     pub(super) min: (i32, i32),
+    /// Download percent or `REMOVING` while the background is being removed.
+    cutting: Option<Arc<AtomicU32>>,
 }
 impl Editor {
     fn key(&self) -> Key {
@@ -155,9 +181,9 @@ impl Editor {
                 _ => Lossy::Never,
             };
         }
-        match self.export.format.or(self.source_format()) {
-            Some(Jpeg) => Lossy::Always,
-            Some(WebP | Avif | Jxl) => Lossy::Choice,
+        match format(self.key(), self.source_format()) {
+            Jpeg => Lossy::Always,
+            WebP | Avif | Jxl => Lossy::Choice,
             _ => Lossy::Never,
         }
     }
@@ -165,7 +191,7 @@ impl Editor {
     pub(super) fn can_overwrite(&self) -> Option<bool> {
         self.doc.source.path()?;
         let source = self.source_format();
-        Some(source.is_some() && self.export.format.is_none_or(|f| Some(f) == source))
+        Some(source.is_some_and(|s| format(self.key(), source) == s))
     }
     pub(super) fn estimate_text(&self) -> String {
         match &self.estimate {
@@ -212,6 +238,9 @@ impl Editor {
 impl Pin {
     pub(super) fn editing(&self) -> bool {
         self.editor.as_ref().is_some_and(|e| e.active)
+    }
+    pub(super) fn cutting(&self) -> bool {
+        self.editor.as_ref().is_some_and(|e| e.cutting.is_some())
     }
     /// Size of what the pin shows, after edits.
     pub(super) fn content(&self) -> (u32, u32) {
@@ -398,7 +427,10 @@ impl Pin {
             Control::FlipV => self.change(|s, size| s.flip(size, false)),
             Control::Undo => self.history(History::undo),
             Control::Redo => self.history(History::redo),
-            Control::Reset => self.history(History::reset),
+            Control::Reset => {
+                editor.cutting = None;
+                self.history(History::reset);
+            }
             Control::Scale(percent) => {
                 let resize = editor.scaled(percent);
                 self.change(|s, _| s.resize = resize);
@@ -416,7 +448,11 @@ impl Pin {
             Control::Format(format) => editor.export.format = format,
             Control::Lossy(lossy) => editor.export.lossy = lossy,
             Control::Keep(keep) => editor.export.keep = keep,
-            Control::Tone(_) | Control::Quality | Control::Save | Control::Overwrite => {}
+            Control::Tone(_)
+            | Control::Quality
+            | Control::Save
+            | Control::Overwrite
+            | Control::Cutout => {}
         }
         self.redraw = true;
     }
@@ -498,6 +534,16 @@ pub(super) fn schedule(id: u64, pin: &mut Pin, worker: &Worker, swap: bool) {
     let Some(editor) = pin.editor.as_deref_mut() else {
         return;
     };
+    if let Some(progress) = &editor.cutting {
+        let text = match progress.load(Ordering::Relaxed) {
+            REMOVING => "Removing background…".into(),
+            percent => format!("Downloading model {percent}%"),
+        };
+        // The app polls while this runs, so the status outlives each poll but not the editor.
+        let changed = pin.toast.as_ref().is_none_or(|(t, _)| *t != text);
+        pin.toast = Some((text, Instant::now() + Duration::from_secs(1)));
+        pin.redraw |= changed;
+    }
     if render && !editor.previewing {
         let (doc, cache, serial) = (editor.doc.clone(), editor.cache.clone(), editor.serial);
         let mut edit = editor.history.current;
@@ -524,7 +570,7 @@ pub(super) fn schedule(id: u64, pin: &mut Pin, worker: &Worker, swap: bool) {
         let (doc, key, serial) = (editor.doc.clone(), editor.key(), editor.serial);
         editor.estimating = worker.spawn(move || {
             let result = doc.get().and_then(|original| {
-                let after = encode_with(original, key).map_err(|e| e.to_string())?;
+                let after = encode_with(&doc, key).map_err(|e| e.to_string())?;
                 Ok(Estimate {
                     before: original.bytes.len(),
                     after: after.map(Arc::new),
@@ -551,14 +597,13 @@ fn preview(
     size: (u32, u32),
     swap: bool,
 ) -> crate::Result<Arc<Frame>> {
-    let original = doc.get()?;
     let geometry = edit.geometry();
     let mut raster = {
         let mut cache = cache.lock().unwrap();
         match &*cache {
             Some((g, s, raster)) if (*g, *s) == (geometry, size) => raster.clone(),
             _ => {
-                let raster = geometry.render(&original.raster, Some(size))?;
+                let raster = geometry.render(doc.raster(&edit)?, Some(size))?;
                 *cache = Some((geometry, size, raster.clone()));
                 raster
             }
@@ -573,7 +618,8 @@ fn preview(
 
 /// Encodes the edited image, compressing the source when nothing changes its pixels or format.
 /// Returns `None` when compressing would not shrink it.
-fn encode_with(original: &Original, (edit, export): Key) -> crate::Result<Option<Vec<u8>>> {
+fn encode_with(doc: &Doc, (edit, export): Key) -> crate::Result<Option<Vec<u8>>> {
+    let original = doc.get()?;
     if export.format.is_none() && edit.is_identity() {
         let options = CompressOptions {
             lossy: export.lossy,
@@ -582,7 +628,7 @@ fn encode_with(original: &Original, (edit, export): Key) -> crate::Result<Option
         };
         return encode::compress(&original.bytes, &options);
     }
-    let format = export.format.or(original.format).unwrap_or(Format::Png);
+    let format = format((edit, export), original.format);
     let options = ConvertOptions {
         format,
         quality: export.quality,
@@ -591,7 +637,7 @@ fn encode_with(original: &Original, (edit, export): Key) -> crate::Result<Option
         background: [255; 3],
         keep_metadata: export.keep,
     };
-    encode::convert(edit.apply(&original.raster)?, &options).map(Some)
+    encode::convert(edit.apply(doc.raster(&edit)?)?, &options).map(Some)
 }
 
 struct Saved {
@@ -611,7 +657,7 @@ fn save(
     let original = doc.get()?;
     let encoded = match encoded {
         Some(encoded) => encoded,
-        None => encode_with(original, key)?.map(Arc::new),
+        None => encode_with(doc, key)?.map(Arc::new),
     };
     let Some(bytes) = encoded else {
         return Ok(None);
@@ -654,7 +700,7 @@ fn sibling(
     stamp: &str,
     number: u32,
 ) -> crate::Result<PathBuf> {
-    let format = export.format.or(original.format).unwrap_or(Format::Png);
+    let format = format((edit, export), original.format);
     let number = if number > 1 {
         format!("-{number}")
     } else {
@@ -755,7 +801,7 @@ enum Snapshot {
 }
 fn clipboard_png(snapshot: Snapshot) -> crate::Result<Vec<u8>> {
     let mut raster = match snapshot {
-        Snapshot::Edited(doc, edit) => edit.apply(&doc.get()?.raster)?,
+        Snapshot::Edited(doc, edit) => edit.apply(doc.raster(&edit)?)?,
         Snapshot::Source(source) => Raster::load(&source.read()?, source.path())?,
     };
     // Paste targets often ignore profiles, so the clipboard holds plain sRGB without
@@ -788,6 +834,7 @@ impl App {
                     doc: Arc::new(Doc {
                         source: pin.source.clone(),
                         cell: OnceLock::new(),
+                        cutout: OnceLock::new(),
                     }),
                     size: pin.source.size,
                     history: History::default(),
@@ -803,6 +850,7 @@ impl App {
                     cache: Arc::default(),
                     restore: (pin.zoom, pin.size, pin.inspect, pin.center),
                     min,
+                    cutting: None,
                 }));
                 pin.playing = false;
             }
@@ -831,6 +879,7 @@ impl App {
             keysyms::KEY_t => Control::Tool(Tool::Tone),
             keysyms::KEY_z => Control::Tool(Tool::Resize),
             keysyms::KEY_x => Control::Tool(Tool::Export),
+            keysyms::KEY_b => Control::Cutout,
             keysyms::KEY_Return | keysyms::KEY_KP_Enter if cropping => {
                 pin.end_crop(true);
                 return true;
@@ -856,6 +905,7 @@ impl App {
         match control {
             Control::Save => self.save(id, false),
             Control::Overwrite => self.save(id, true),
+            Control::Cutout => self.cutout(id),
             _ => {
                 if let Some(pin) = self.pins.get_mut(&id) {
                     pin.control(control);
@@ -1045,6 +1095,60 @@ impl App {
         });
         if !spawned {
             self.toast(id, "cannot start saving".into());
+        }
+    }
+    /// Removes the background, downloading the model on first use, or toggles a removed one.
+    fn cutout(&mut self, id: u64) {
+        let Some(pin) = self.pins.get_mut(&id) else {
+            return;
+        };
+        let Some(editor) = pin.editor.as_deref_mut().filter(|e| e.cutting.is_none()) else {
+            return;
+        };
+        if editor.history.current.cutout || editor.doc.cutout.get().is_some() {
+            return pin.change(|s, _| s.cutout = !s.cutout);
+        }
+        let (doc, serial) = (editor.doc.clone(), editor.serial);
+        let progress = Arc::new(AtomicU32::new(REMOVING));
+        editor.cutting = Some(progress.clone());
+        let token = progress.clone();
+        let spawned = self.worker.as_ref().unwrap().spawn(move || {
+            let result = (|| -> crate::Result<()> {
+                let mut raster = doc.get()?.raster.clone();
+                let model = cutout::default_model(&mut |done, total| {
+                    let percent = (done * 100 / total.max(1)).min(99) as u32;
+                    progress.store(percent, Ordering::Relaxed);
+                })?;
+                progress.store(REMOVING, Ordering::Relaxed);
+                cutout::Model::load(&model)?.cut(&mut raster)?;
+                let _ = doc.cutout.set(raster);
+                Ok(())
+            })()
+            .map_err(|e| e.to_string());
+            Box::new(move |app: &mut App, _: &QueueHandle<App>| app.cut(id, serial, &token, result))
+        });
+        if !spawned {
+            editor.cutting = None;
+            self.toast(id, "cannot start removing the background".into());
+        }
+    }
+    fn cut(&mut self, id: u64, serial: u64, token: &Arc<AtomicU32>, result: Result<(), String>) {
+        let Some(pin) = self.pins.get_mut(&id) else {
+            return;
+        };
+        let Some(editor) = pin.editor.as_deref_mut().filter(|e| {
+            e.serial == serial && e.cutting.as_ref().is_some_and(|p| Arc::ptr_eq(p, token))
+        }) else {
+            return;
+        };
+        editor.cutting = None;
+        let active = editor.active;
+        (pin.toast, pin.redraw) = (None, true);
+        match result {
+            // A pin that left edit mode meanwhile keeps the result for the next toggle.
+            Ok(()) if active => pin.change(|s, _| s.cutout = true),
+            Ok(()) => {}
+            Err(error) => self.toast(id, error),
         }
     }
     /// Copies the shown image as PNG to the clipboard of `seat`.

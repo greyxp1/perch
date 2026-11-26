@@ -5,7 +5,7 @@ use std::{
     collections::HashSet,
     ffi::OsString,
     fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
+    io::{ErrorKind, IsTerminal, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
@@ -34,6 +34,29 @@ Options:
   --jobs N          Images to process at once
 ";
 
+const CUTOUT_HELP: &str = "\
+Usage: perch cutout IMAGE... [OPTIONS]
+
+Removes the background of photos with the RMBG-1.4 model, which is downloaded
+once into ~/.cache/perch/models and runs offline. Each result is written next to
+its source as a transparent PNG with a -cutout suffix. Orientation, color
+profiles and existing transparency are kept. JPEG and BMP have no transparency,
+so they get a white background unless --bg is given.
+
+Options:
+  --to FORMAT       Output format (default PNG)
+  --bg COLOR        Fill the removed background with a color such as #ffffff
+  --trim            Crop to the remaining subject
+  --model PATH      Use another ONNX model with RMBG-1.4 input and output
+  --quality N       JPEG, WebP, AVIF and JXL quality from 1 to 100 (default 85)
+  --lossless        Encode WebP, AVIF and JXL losslessly
+  --resize SIZE     Scale to fit WxH, to a width Wx or height xH, or by N%
+  --keep-metadata   Keep EXIF and XMP metadata
+  --out PATH        Output directory, or output file for one image
+  --overwrite       Replace existing files
+  --jobs N          Images to process at once (default 1)
+";
+
 const COMPRESS_HELP: &str = "\
 Usage: perch compress IMAGE... [OPTIONS]
 
@@ -54,17 +77,23 @@ Options:
   --jobs N          Images to process at once
 ";
 
-/// Runs `perch convert` or `perch compress` with the arguments after the command.
+/// Runs `perch convert`, `perch cutout` or `perch compress` with the arguments after the command.
 pub fn run(command: &str, args: &[OsString]) -> Result<()> {
-    let convert = command == "convert";
+    let (compress, cutout) = (command == "compress", command == "cutout");
     let mut files = Vec::new();
     let mut format = None;
     let mut quality = 85;
     let (mut lossless, mut lossy, mut keep_metadata, mut overwrite) = (false, false, false, false);
     let mut resize = None;
-    let mut background = [255; 3];
+    let mut background = None;
+    let (mut trim, mut model) = (false, None);
     let mut out = None;
-    let mut jobs = thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    // Inference already uses every core.
+    let mut jobs = if cutout {
+        1
+    } else {
+        thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let Some(text) = arg.to_str().filter(|t| t.starts_with('-') && t.len() > 1) else {
@@ -88,7 +117,12 @@ pub fn run(command: &str, args: &[OsString]) -> Result<()> {
         };
         match name {
             "-h" | "--help" => {
-                print!("{}", if convert { CONVERT_HELP } else { COMPRESS_HELP });
+                let help = match command {
+                    "convert" => CONVERT_HELP,
+                    "cutout" => CUTOUT_HELP,
+                    _ => COMPRESS_HELP,
+                };
+                print!("{help}");
                 return Ok(());
             }
             "--" => files.extend(args.by_ref().map(PathBuf::from)),
@@ -109,20 +143,22 @@ pub fn run(command: &str, args: &[OsString]) -> Result<()> {
                     .filter(|&n| n > 0)
                     .ok_or("--jobs must be a positive number")?;
             }
-            "--to" if convert => {
+            "--to" if !compress => {
                 let value = text(value()?)?;
                 format = Some(Format::parse(&value).ok_or(format!("unsupported format {value}"))?);
             }
-            "--lossless" if convert => lossless = true,
-            "--resize" if convert => {
+            "--lossless" if !compress => lossless = true,
+            "--resize" if !compress => {
                 let value = text(value()?)?;
                 resize = Some(Resize::parse(&value).ok_or(format!("invalid size {value}"))?);
             }
-            "--bg" if convert => {
+            "--bg" if !compress => {
                 let value = text(value()?)?;
-                background = color(&value).ok_or(format!("invalid color {value}"))?;
+                background = Some(color(&value).ok_or(format!("invalid color {value}"))?);
             }
-            "--lossy" if !convert => lossy = true,
+            "--trim" if cutout => trim = true,
+            "--model" if cutout => model = Some(PathBuf::from(value()?)),
+            "--lossy" if compress => lossy = true,
             _ => return Err(format!("unknown option {name}, see perch {command} --help").into()),
         }
     }
@@ -133,18 +169,25 @@ pub fn run(command: &str, args: &[OsString]) -> Result<()> {
     if out.is_some() && !directory && files.len() > 1 {
         return Err("--out must be an existing directory for several images".into());
     }
-    if convert {
-        let format = format.ok_or("--to is required")?;
+    if !compress {
+        let format = match format {
+            Some(format) => format,
+            None if cutout => Format::Png,
+            None => return Err("--to is required".into()),
+        };
         let options = ConvertOptions {
             format,
             quality,
             lossless,
             resize,
-            background,
+            background: background.unwrap_or([255; 3]),
             keep_metadata,
         };
         let targets = targets(&files, |source| {
-            let target = source.with_extension(format.extension());
+            let mut target = source.with_extension(format.extension());
+            if cutout {
+                target = suffixed(&target, "-cutout")?;
+            }
             Some(match &out {
                 Some(dir) if directory => dir.join(target.file_name()?),
                 Some(file) => file.clone(),
@@ -152,10 +195,29 @@ pub fn run(command: &str, args: &[OsString]) -> Result<()> {
                 None => target,
             })
         })?;
+        let model = if cutout {
+            let path = match model {
+                Some(path) => path,
+                None => crate::cutout::default_model(&mut progress())?,
+            };
+            Some(crate::cutout::Model::load(&path)?)
+        } else {
+            None
+        };
         batch(&targets, jobs, |source, target| {
             check(target, overwrite)?;
             let bytes = fs::read(source)?;
-            let output = super::convert(Raster::load(&bytes, Some(source))?, &options)?;
+            let mut raster = Raster::load(&bytes, Some(source))?;
+            if let Some(model) = &model {
+                model.cut(&mut raster)?;
+                if trim {
+                    crate::cutout::trim(&mut raster);
+                }
+                if let Some(color) = background {
+                    raster.flatten(color)?;
+                }
+            }
+            let output = super::convert(raster, &options)?;
             write(Some(source), target, &output, overwrite)?;
             Ok(format!(
                 "{} -> {}: {} -> {}",
@@ -203,6 +265,25 @@ pub fn run(command: &str, args: &[OsString]) -> Result<()> {
                 size(output.len())
             ))
         })
+    }
+}
+
+/// Shows download progress on one terminal line, or announces the download once otherwise.
+fn progress() -> impl FnMut(u64, u64) {
+    let terminal = std::io::stderr().is_terminal();
+    let mut shown = None;
+    move |done, total| {
+        let percent = (done * 100 / total.max(1)).min(100);
+        if shown == Some(percent) || (!terminal && shown.is_some()) {
+            return;
+        }
+        shown = Some(percent);
+        let line = format!("Downloading model {percent}% of {}", size(total as usize));
+        match (terminal, done < total) {
+            (false, _) => eprintln!("Downloading model, {}", size(total as usize)),
+            (true, true) => eprint!("\r{line}"),
+            (true, false) => eprintln!("\r{line}"),
+        }
     }
 }
 

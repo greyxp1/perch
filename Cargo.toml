@@ -24,6 +24,10 @@ png = "0.18.1"
 bytemuck = "1.25.2"
 oxipng = { version = "10.2.1", default-features = false }
 exoquant = "0.2.0"
+tract-onnx = { version = "0.23.10", default-features = false }
+tract-linalg = { version = "0.23.10", features = ["multithread-mm"] }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+ring = "0.17.14"
 
 [build-dependencies]
 bindgen = { version = "0.72.1", default-features = false, features = ["runtime"] }

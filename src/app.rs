@@ -754,6 +754,8 @@ impl App {
             redraw
                 .into_iter()
                 .chain(pin.toast.as_ref().map(|(_, until)| *until))
+                // Background removal reports progress through shared state.
+                .chain(pin.cutting().then(|| now + Duration::from_millis(200)))
         });
         repeats
             .chain(frames)
