@@ -11,12 +11,16 @@ use std::{
     time::{Duration, Instant},
 };
 use wayland_client::{
-    QueueHandle,
+    Proxy, QueueHandle,
     protocol::{
         wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_seat, wl_shm, wl_surface,
     },
 };
 use wayland_protocols::{
+    wp::cursor_shape::v1::client::{
+        wp_cursor_shape_device_v1::{self, Shape},
+        wp_cursor_shape_manager_v1,
+    },
     wp::viewporter::client::{wp_viewport, wp_viewporter},
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
@@ -24,6 +28,7 @@ use worker::{Action, Done, Job, Output, Step, Token, Worker};
 use xkb::keysyms;
 use xkbcommon::xkb;
 
+mod inspect;
 mod wayland;
 mod worker;
 
@@ -41,6 +46,13 @@ struct Seat {
     repeat_rate: i32,
     repeat_delay: i32,
     repeating: Option<(u32, u32, Instant)>,
+    cursor: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+    /// The serial of the latest pointer enter, which setting the cursor needs.
+    enter: u32,
+    /// The cursor last set since then.
+    shape: Option<Shape>,
+    scroll: inspect::Scroll,
+    wheel: inspect::Wheel,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Work {
@@ -76,6 +88,13 @@ struct Pin {
     next_frame: Instant,
     callback: Option<(wl_callback::WlCallback, Instant)>,
     visible: bool,
+    /// The latest rendered frame.
+    base: Option<Arc<Frame>>,
+    /// The image area the base shows.
+    shown: Option<View>,
+    motion: Option<inspect::Motion>,
+    /// Whether the inspected view changed since the last commit.
+    redraw: bool,
 }
 impl Pin {
     fn neighbor(&self, direction: isize) -> usize {
@@ -127,7 +146,7 @@ impl Pin {
     fn initial_size(&mut self) {
         self.zoom = self.fit();
         self.size_to_zoom();
-        self.inspect = false;
+        (self.inspect, self.motion) = (false, None);
         self.center_image();
     }
     fn constraints(&self) {
@@ -150,34 +169,33 @@ impl Pin {
         };
     }
     fn view(&self) -> View {
-        let inspect = self.inspect.then_some((self.zoom, self.center));
-        view(self.source.size, self.size, self.scale, inspect)
-    }
-    fn zoom(&mut self, value: f64) {
-        let (minimum, maximum) = if self.inspect {
-            (self.fit_in(self.size, 1.0), 8.0)
+        if self.inspect {
+            self.inspect_view()
         } else {
-            (
-                0.05_f64.min(self.fit()),
-                self.fit_in(self.bounds, 1.0).min(8.0),
-            )
-        };
+            view(self.source.size, self.size, self.scale)
+        }
+    }
+    /// Resizes the window outside inspection.
+    fn zoom(&mut self, value: f64) {
+        let (minimum, maximum) = (
+            0.05_f64.min(self.fit()),
+            self.fit_in(self.bounds, 1.0).min(8.0),
+        );
         let zoom = (self.zoom * 1.1_f64.powf(-value / 15.0)).clamp(minimum, maximum.max(minimum));
         if zoom == self.zoom {
             return;
         }
         self.zoom = zoom;
-        if self.inspect {
-            self.clamp_center();
-        } else {
-            self.size_to_zoom();
-            self.constraints();
-            if self.buffer.is_some() {
-                self.viewport.set_destination(self.size.0, self.size.1);
-                self.surface.commit();
-            }
+        self.size_to_zoom();
+        self.constraints();
+        if self.buffer.is_some() {
+            self.viewport.set_destination(self.size.0, self.size.1);
+            self.surface.commit();
         }
         self.invalidate();
+    }
+    fn redrawing(&self) -> bool {
+        (self.redraw || self.motion.is_some()) && self.base.is_some()
     }
     fn arm_callback(&mut self, id: u64, qh: &QueueHandle<App>) {
         self.callback = Some((self.surface.frame(qh, id), Instant::now()));
@@ -223,6 +241,7 @@ struct App {
     worker: Option<Worker>,
     next_id: u64,
     abgr: bool,
+    cursor_shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
 }
 impl App {
     fn id(&mut self) -> u64 {
@@ -292,6 +311,10 @@ impl App {
             next_frame: Instant::now(),
             callback: None,
             visible: true,
+            base: None,
+            shown: None,
+            motion: None,
+            redraw: false,
         };
         pin.initial_size();
         pin.title();
@@ -397,12 +420,14 @@ impl App {
                 pin.invalidate();
                 pin.title();
             }
+            // Entering renders a buffer to pan and zoom without the worker, while the current
+            // one stands in for it.
             keysyms::KEY_Tab => {
                 pin.inspect = !pin.inspect;
-                if !pin.inspect {
-                    pin.zoom = pin.fit_in(pin.size, 1.0);
-                }
+                pin.motion = None;
+                pin.zoom = pin.fit_in(pin.size, 1.0);
                 pin.center_image();
+                pin.redraw = true;
                 pin.invalidate();
                 pin.title();
             }
@@ -422,13 +447,15 @@ impl App {
                     pin.fit()
                 };
                 if pin.inspect {
+                    pin.motion = None;
                     pin.center_image();
                     pin.clamp_center();
+                    pin.redraw = true;
                 } else {
                     pin.size_to_zoom();
                     pin.constraints();
+                    pin.invalidate();
                 }
-                pin.invalidate();
             }
             _ => {}
         }
@@ -478,6 +505,7 @@ impl App {
                     pin.title();
                     match frame {
                         Some((view, frame)) if view == pin.view() => {
+                            pin.shown = Some(view);
                             self.present(id, frame, None, false, qh)
                         }
                         _ => pin.work = Work::Render,
@@ -485,9 +513,13 @@ impl App {
                 }
                 Ok(Output::Rendered {
                     frame,
+                    view,
                     delay,
                     stepped,
-                }) => self.present(id, frame, delay, stepped, qh),
+                }) => {
+                    pin.shown = Some(view);
+                    self.present(id, frame, delay, stepped, qh)
+                }
                 Err(error) => {
                     eprintln!("perch: {error}");
                     pin.index = pin.loaded_index;
@@ -503,6 +535,40 @@ impl App {
             }
         }
     }
+    /// Attaches the latest frame and shows the inspected part of it.
+    fn attach(&mut self, id: u64, qh: &QueueHandle<Self>) {
+        let pin = self.pins.get_mut(&id).unwrap();
+        let Some(base) = pin.base.clone() else {
+            return;
+        };
+        pin.settle();
+        // Inspection keeps the attached buffer, so the compositor pans and zooms it without
+        // another copy or upload.
+        let attached = (pin.buffer.as_ref())
+            .and_then(|b| b.data::<Arc<Frame>>())
+            .is_some_and(|frame| Arc::ptr_eq(frame, &base));
+        if !attached {
+            let buffer = wayland::buffer(self.shm.as_ref().unwrap(), base, self.abgr, qh);
+            pin.surface.attach(Some(&buffer), 0, 0);
+            pin.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+            if let Some(old) = pin.buffer.replace(buffer) {
+                old.destroy();
+            }
+        }
+        let [x, y, w, h] = pin.source_rect().unwrap_or([-1.0; 4]);
+        pin.viewport.set_source(x, y, w, h);
+        pin.viewport.set_destination(pin.size.0, pin.size.1);
+        pin.redraw = false;
+        if pin.inspect && pin.work == Work::Idle && !pin.covered() && pin.shown != Some(pin.view())
+        {
+            pin.work = Work::Render;
+        }
+        // Pointer motion arrives far faster than displays refresh, so inspected views redraw
+        // once the compositor asks for the next frame.
+        if pin.inspect && pin.callback.is_none() {
+            pin.arm_callback(id, qh);
+        }
+    }
     fn present(
         &mut self,
         id: u64,
@@ -512,12 +578,10 @@ impl App {
         qh: &QueueHandle<Self>,
     ) {
         let pin = self.pins.get_mut(&id).unwrap();
-        let buffer = frame.buffer(self.shm.as_ref().unwrap(), self.abgr, qh);
-        let old = pin.buffer.replace(buffer.clone());
-        let first = old.inspect(wl_buffer::WlBuffer::destroy).is_none();
-        pin.viewport.set_destination(pin.size.0, pin.size.1);
-        pin.surface.attach(Some(&buffer), 0, 0);
-        pin.surface.damage_buffer(0, 0, frame.width, frame.height);
+        let first = pin.buffer.is_none();
+        pin.base = Some(frame);
+        self.attach(id, qh);
+        let pin = self.pins.get_mut(&id).unwrap();
         if stepped {
             pin.ended = delay.is_none();
             if let Some(delay) = delay {
@@ -588,7 +652,7 @@ impl App {
             if !pin.configured || pin.work == Work::Loading {
                 continue;
             }
-            if pin.playing && !pin.visible && pin.callback.is_none() {
+            if pin.playing && !pin.visible && pin.callback.is_none() && !pin.redraw {
                 pin.arm_callback(id, qh);
                 pin.surface.commit();
             }
@@ -614,6 +678,20 @@ impl App {
                 }
             }
         }
+        // A pending frame callback redraws once it fires, at the display's refresh rate,
+        // with a 250 ms fallback if the compositor withholds callbacks while occluded.
+        let stall = Duration::from_millis(250);
+        let redraws: Vec<_> = (self.pins.iter())
+            .filter(|(_, pin)| {
+                pin.redrawing()
+                    && (pin.callback.as_ref()).is_none_or(|(_, armed)| *armed + stall <= now)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in redraws {
+            self.attach(id, qh);
+            self.pins[&id].surface.commit();
+        }
         // Leave overdue repeats and frames pending while the worker finishes the current frame.
         let repeats = self
             .seats
@@ -628,8 +706,12 @@ impl App {
                     && pin.callback.is_none()
             })
             .map(|pin| pin.next_frame);
+        let stalled = (self.pins.values())
+            .filter(|pin| pin.redrawing())
+            .filter_map(|pin| Some(pin.callback.as_ref()?.1 + stall));
         repeats
             .chain(frames)
+            .chain(stalled)
             .filter(|&deadline| deadline > now)
             .min()
             .map(|deadline| deadline - now)

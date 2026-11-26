@@ -1,4 +1,4 @@
-use super::{App, Seat, Work, worker::Worker};
+use super::{App, Seat, Shape, Work, worker::Worker};
 use crate::{Result, ipc, shm::Frame};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -8,6 +8,7 @@ use std::{
     fs::File,
     os::fd::{AsFd, OwnedFd},
     os::unix::fs::FileExt,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use wayland_client::{
@@ -18,29 +19,30 @@ use wayland_client::{
     },
 };
 use wayland_protocols::{
+    wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1},
     wp::viewporter::client::{wp_viewport, wp_viewporter},
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
 use xkb::keysyms;
 use xkbcommon::xkb;
 
-impl Frame {
-    pub(super) fn buffer(
-        &self,
-        shm: &wl_shm::WlShm,
-        abgr: bool,
-        qh: &QueueHandle<App>,
-    ) -> wl_buffer::WlBuffer {
-        let format = if abgr {
-            wl_shm::Format::Abgr8888
-        } else {
-            wl_shm::Format::Argb8888
-        };
-        let pool = shm.create_pool(self.file.as_fd(), self.bytes() as i32, qh, ());
-        let buffer = pool.create_buffer(0, self.width, self.height, self.width * 4, format, qh, ());
-        pool.destroy();
-        buffer
-    }
+/// A buffer showing `frame`, which it keeps to tell whether the frame is already attached.
+pub(super) fn buffer(
+    shm: &wl_shm::WlShm,
+    frame: Arc<Frame>,
+    abgr: bool,
+    qh: &QueueHandle<App>,
+) -> wl_buffer::WlBuffer {
+    let format = if abgr {
+        wl_shm::Format::Abgr8888
+    } else {
+        wl_shm::Format::Argb8888
+    };
+    let (width, height) = (frame.width, frame.height);
+    let pool = shm.create_pool(frame.file.as_fd(), frame.bytes() as i32, qh, ());
+    let buffer = pool.create_buffer(0, width, height, width * 4, format, qh, frame);
+    pool.destroy();
+    buffer
 }
 
 /// Implements `Dispatch` for `App` with a handler taking the state, proxy, event, user data and queue.
@@ -85,6 +87,15 @@ dispatch!(
                     state.wm_base = Some(registry.bind(name, 4, qh, ()))
                 }
                 "wp_viewporter" => state.viewporter = Some(registry.bind(name, 1, qh, ())),
+                "wp_cursor_shape_manager_v1" => {
+                    let manager: wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 =
+                        registry.bind(name, 1, qh, ());
+                    for seat in state.seats.values_mut() {
+                        seat.cursor =
+                            (seat.pointer.as_ref()).map(|p| manager.get_pointer(p, qh, ()));
+                    }
+                    state.cursor_shapes = Some(manager);
+                }
                 "wl_seat" if version >= 5 => {
                     state.seats.insert(
                         name,
@@ -100,6 +111,11 @@ dispatch!(
                             repeat_rate: 0,
                             repeat_delay: 0,
                             repeating: None,
+                            cursor: None,
+                            enter: 0,
+                            shape: None,
+                            scroll: Default::default(),
+                            wheel: Default::default(),
                         },
                     );
                 }
@@ -107,6 +123,9 @@ dispatch!(
             },
             wl_registry::Event::GlobalRemove { name } => {
                 if let Some(seat) = state.seats.remove(&name) {
+                    if let Some(cursor) = seat.cursor {
+                        cursor.destroy();
+                    }
                     if let Some(pointer) = seat.pointer {
                         pointer.release();
                     }
@@ -174,9 +193,15 @@ dispatch!(wl_seat::WlSeat, u32, |state, _, event, name, qh| {
     {
         if capabilities.contains(wl_seat::Capability::Pointer) {
             if seat.pointer.is_none() {
-                seat.pointer = Some(seat.wl.get_pointer(qh, *name));
+                let pointer = seat.wl.get_pointer(qh, *name);
+                seat.cursor =
+                    (state.cursor_shapes.as_ref()).map(|m| m.get_pointer(&pointer, qh, ()));
+                seat.pointer = Some(pointer);
             }
         } else {
+            if let Some(cursor) = seat.cursor.take() {
+                cursor.destroy();
+            }
             if let Some(pointer) = seat.pointer.take() {
                 pointer.release();
             }
@@ -204,6 +229,7 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
     };
     match event {
         wl_pointer::Event::Enter {
+            serial,
             surface,
             surface_x,
             surface_y,
@@ -211,6 +237,7 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
         } => {
             seat.pin = surface.data::<u64>().copied();
             seat.position = (surface_x, surface_y);
+            (seat.enter, seat.shape) = (serial, None);
         }
         wl_pointer::Event::Leave { .. } => {
             seat.pin = None;
@@ -226,10 +253,7 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
             if seat.dragging
                 && let Some(pin) = seat.pin.and_then(|id| state.pins.get_mut(&id))
             {
-                pin.center.0 -= (surface_x - old.0) / pin.zoom;
-                pin.center.1 -= (surface_y - old.1) / pin.zoom;
-                pin.clamp_center();
-                pin.invalidate();
+                pin.pan((surface_x - old.0, surface_y - old.1));
             }
         }
         wl_pointer::Event::Button {
@@ -241,9 +265,12 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
             if let Some(id) = seat.pin {
                 if button == 0x110 {
                     if pressed == wl_pointer::ButtonState::Pressed {
-                        if let Some(pin) = state.pins.get(&id) {
+                        if let Some(pin) = state.pins.get_mut(&id) {
                             if pin.inspect {
+                                // Panning takes over from a zoom animation where it is.
+                                pin.stop();
                                 seat.dragging = true;
+                                seat.wheel.reset();
                             } else {
                                 pin.toplevel._move(&seat.wl, serial);
                             }
@@ -256,14 +283,31 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
                 }
             }
         }
+        wl_pointer::Event::AxisSource {
+            axis_source: WEnum::Value(source),
+        } => seat.scroll.wheel = source == wl_pointer::AxisSource::Wheel,
+        wl_pointer::Event::AxisDiscrete {
+            axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+            discrete,
+        } => seat.scroll.steps += discrete,
         wl_pointer::Event::Axis {
             axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
             value,
             ..
-        } => {
-            if let Some(pin) = seat.pin.and_then(|id| state.pins.get_mut(&id)) {
-                pin.zoom(value);
+        } => seat.scroll.value += value,
+        wl_pointer::Event::Frame => {
+            let scroll = std::mem::take(&mut seat.scroll);
+            if scroll.value != 0.0
+                && let Some(pin) = seat.pin.and_then(|id| state.pins.get_mut(&id))
+            {
+                if !pin.inspect {
+                    pin.zoom(scroll.value);
+                } else if !seat.dragging {
+                    let delta = seat.wheel.delta(&scroll, Instant::now());
+                    pin.zoom_by((-delta * 0.0006).exp(), seat.position);
+                }
             }
+            state.update_cursor(*name);
         }
         _ => {}
     }
@@ -381,10 +425,35 @@ dispatch!(wl_surface::WlSurface, u64, |state, _, event, id, _| {
         pin.invalidate();
     }
 });
-delegate_noop!(App: ignore wl_buffer::WlBuffer);
+dispatch!(wl_buffer::WlBuffer, Arc<Frame>, |_, _, _, _, _| {});
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(App: ignore wp_viewporter::WpViewporter);
 delegate_noop!(App: ignore wp_viewport::WpViewport);
+delegate_noop!(App: wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
+delegate_noop!(App: wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
+
+impl App {
+    /// Shows whether dragging pans the image under the pointer of seat `name`.
+    fn update_cursor(&mut self, name: u32) {
+        let Some(seat) = self.seats.get_mut(&name) else {
+            return;
+        };
+        let (Some(cursor), Some(pin)) = (&seat.cursor, seat.pin.and_then(|id| self.pins.get(&id)))
+        else {
+            return;
+        };
+        let zoomed = pin.inspect && pin.zoom > pin.zoom_range().0 * (1.0 + 1e-9);
+        let shape = match (zoomed, seat.dragging) {
+            (true, true) => Shape::Grabbing,
+            (true, false) => Shape::Grab,
+            _ => Shape::Default,
+        };
+        if seat.shape != Some(shape) {
+            cursor.set_shape(seat.enter, shape);
+            seat.shape = Some(shape);
+        }
+    }
+}
 
 pub fn run() -> Result<()> {
     image_extras::register();

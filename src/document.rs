@@ -112,47 +112,32 @@ pub fn fit_zoom(source: (u32, u32), bounds: (i32, i32)) -> f64 {
 /// The view a newly loaded image opens with.
 pub fn fit_view(source: (u32, u32), bounds: (i32, i32), scale: i32) -> View {
     let size = scaled(source, fit_zoom(source, bounds));
-    view(source, size, scale, None)
+    view(source, size, scale)
 }
-pub fn view(
-    source: (u32, u32),
-    size: (i32, i32),
-    scale: i32,
-    inspect: Option<(f64, (f64, f64))>,
-) -> View {
+/// The whole image filling a window of logical `size`, at most at its original size.
+pub fn view(source: (u32, u32), size: (i32, i32), scale: i32) -> View {
     let (mut width, mut height) = (
         f64::from(size.0) * f64::from(scale),
         f64::from(size.1) * f64::from(scale),
     );
-    if inspect.is_none() {
-        let ratio = (f64::from(source.0) / width)
-            .min(f64::from(source.1) / height)
-            .min(1.0);
-        width *= ratio;
-        height *= ratio;
-    }
+    let ratio = (f64::from(source.0) / width)
+        .min(f64::from(source.1) / height)
+        .min(1.0);
+    width *= ratio;
+    height *= ratio;
     let pixels = crate::RENDER_BYTES / 4;
     let ratio = (pixels as f64 / (width * height)).sqrt().min(1.0);
     width = (width * ratio).round().clamp(1.0, pixels as f64);
     height = (height * ratio)
         .round()
         .clamp(1.0, (pixels / width as usize) as f64);
-    let (left, top, span_width, span_height) = match inspect {
-        Some((zoom, center)) => (
-            center.0 - f64::from(size.0) / zoom / 2.0,
-            center.1 - f64::from(size.1) / zoom / 2.0,
-            f64::from(size.0) / zoom,
-            f64::from(size.1) / zoom,
-        ),
-        None => (0.0, 0.0, f64::from(source.0), f64::from(source.1)),
-    };
     View {
         width: width as u32,
         height: height as u32,
-        left,
-        top,
-        span_width,
-        span_height,
+        left: 0.0,
+        top: 0.0,
+        span_width: f64::from(source.0),
+        span_height: f64::from(source.1),
     }
 }
 impl Source {
