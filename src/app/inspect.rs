@@ -25,7 +25,7 @@ impl Motion {
 }
 
 /// CSS `ease-out`, the cubic Bézier through (0, 0), (0.58, 1), at time fraction `t`.
-fn ease(t: f64) -> f64 {
+pub(super) fn ease(t: f64) -> f64 {
     // The curve's x rises monotonically, so bisection finds the parameter at `t`.
     let (mut low, mut high) = (0.0, 1.0);
     for _ in 0..24 {

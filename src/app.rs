@@ -51,7 +51,9 @@ struct Seat {
     keys: Option<xkb::State>,
     repeat_rate: i32,
     repeat_delay: i32,
-    repeating: Option<(u32, u32, Instant)>,
+    repeating: Option<(u32, u32, bool, Instant)>,
+    /// Smooth scrolling left over from editor wheel steps.
+    notches: f64,
     /// The latest key or button serial, which clipboard requests need.
     serial: u32,
     data_device: Option<wl_data_device::WlDataDevice>,
@@ -109,6 +111,12 @@ struct Pin {
     toast: Option<(String, Instant)>,
     /// Whether the HUD, toast or inspected view changed since the last commit.
     redraw: bool,
+    /// Whether the dock changed since it was last drawn.
+    dock_redraw: bool,
+    /// Until when closing again discards unsaved edits.
+    discard: Option<Instant>,
+    /// The window title last set.
+    titled: String,
     hud: hud::Cache,
 }
 impl Pin {
@@ -125,7 +133,7 @@ impl Pin {
         worker::cancel(&self.token);
         self.work = Work::Render;
     }
-    fn title(&self) {
+    fn title(&mut self) {
         let name = self
             .source
             .path()
@@ -143,7 +151,16 @@ impl Pin {
         } else {
             ""
         };
-        self.toplevel.set_title(format!("Perch: {name}{state}"));
+        let edited = if self.editor.as_deref().is_some_and(editor::Editor::unsaved) {
+            " [edited]"
+        } else {
+            ""
+        };
+        let title = format!("Perch: {name}{state}{edited}");
+        if self.titled != title {
+            self.toplevel.set_title(title.clone());
+            self.titled = title;
+        }
     }
     fn fit(&self) -> f64 {
         fit_zoom(self.content(), self.bounds)
@@ -342,6 +359,9 @@ impl App {
             motion: None,
             toast: None,
             redraw: false,
+            dock_redraw: false,
+            discard: None,
+            titled: String::new(),
             hud: hud::Cache::default(),
         };
         pin.initial_size();
@@ -372,6 +392,21 @@ impl App {
         } else {
             self.remove_pin(id);
         }
+    }
+    /// Closes the window, asking again first when that would discard unsaved edits.
+    fn request_close(&mut self, id: u64) {
+        let Some(pin) = self.pins.get_mut(&id) else {
+            return;
+        };
+        let now = Instant::now();
+        if pin.editor.as_deref().is_some_and(editor::Editor::unsaved)
+            && pin.discard.is_none_or(|until| until <= now)
+        {
+            pin.discard = Some(now + Duration::from_secs(3));
+            self.toast(id, "Unsaved edits. Press again to discard".into());
+            return;
+        }
+        self.close_pin(id);
     }
     fn fail_request(&mut self, id: u64) {
         if let Some(pending) = self.pending.remove(&id) {
@@ -466,7 +501,7 @@ impl App {
             _ => {}
         }
         if key == keysyms::KEY_q {
-            self.close_pin(id);
+            self.request_close(id);
             return;
         }
         if key == keysyms::KEY_e {
@@ -671,12 +706,17 @@ impl App {
             (&self.compositor, &self.subcompositor)
         {
             let mut dock = pin.dock.take().unwrap_or_else(|| {
+                pin.dock_redraw = true;
                 let surface = compositor.create_surface(qh, hud::DockOf(id));
                 let subsurface = subcompositor.get_subsurface(&surface, &pin.surface, qh, ());
-                hud::Dock::new(surface, subsurface)
+                hud::Dock::new(id, compositor, surface, subsurface)
             });
-            if let Err(error) = dock.show(pin, &mut self.labels, shm, qh) {
-                eprintln!("perch: {error}");
+            // The dock position only applies with this commit of the image.
+            if pin.dock_redraw || dock.stale(pin) {
+                if let Err(error) = dock.show(pin, &mut self.labels, shm, qh) {
+                    eprintln!("perch: {error}");
+                }
+                pin.dock_redraw = false;
             }
             pin.dock = Some(dock);
         }
@@ -743,18 +783,20 @@ impl App {
         let now = Instant::now();
         let repeats: Vec<_> = (self.seats.iter())
             .filter_map(|(&name, seat)| {
-                let (_, key, deadline) = seat.repeating?;
-                (deadline <= now).then_some((name, seat.key_pin?, key))
+                let (_, key, shift, deadline) = seat.repeating?;
+                (deadline <= now).then_some((name, seat.key_pin?, key, shift))
             })
             .collect();
-        for (name, id, key) in repeats {
+        for (name, id, key, shift) in repeats {
+            // Arrows step sliders and nudge the crop box in edit mode.
             if self.pins.get(&id).is_some_and(|pin| {
-                pin.work == Work::Idle && pin.request.is_none() && pin.paths.len() > 1
+                pin.editing()
+                    || (pin.work == Work::Idle && pin.request.is_none() && pin.paths.len() > 1)
             }) {
                 let seat = self.seats.get_mut(&name).unwrap();
-                seat.repeating.as_mut().unwrap().2 =
+                seat.repeating.as_mut().unwrap().3 =
                     now + Duration::from_secs_f64(1.0 / f64::from(seat.repeat_rate));
-                self.key(id, key, (false, false), name, qh);
+                self.key(id, key, (false, shift), name, qh);
             }
         }
         for pin in self.pins.values_mut() {
@@ -827,11 +869,29 @@ impl App {
             self.attach(id, qh);
             self.pins[&id].surface.commit();
         }
+        // Hover and tooltips redraw only the dock, which needs no commit of the image.
+        let shm = (self.shm.as_ref().unwrap(), self.abgr);
+        for pin in self.pins.values_mut() {
+            if !pin.dock_redraw || pin.redraw || !pin.editing() {
+                continue;
+            }
+            let Some(mut dock) = pin.dock.take() else {
+                continue;
+            };
+            if dock.ready(now) {
+                pin.redraw = dock.stale(pin);
+                if let Err(error) = dock.show(pin, &mut self.labels, shm, qh) {
+                    eprintln!("perch: {error}");
+                }
+                pin.dock_redraw = false;
+            }
+            pin.dock = Some(dock);
+        }
         // Leave overdue repeats and frames pending while the worker finishes the current frame.
         let repeats = self
             .seats
             .values()
-            .filter_map(|seat| Some(seat.repeating?.2));
+            .filter_map(|seat| Some(seat.repeating?.3));
         let frames = (self.pins.values())
             .filter(|pin| {
                 pin.configured
@@ -852,7 +912,16 @@ impl App {
                         .map(|(_, armed)| *armed + Duration::from_millis(250))
                 })
                 .flatten();
-            toast.into_iter().chain(cutting).chain(stalled)
+            let editor = pin.editor.as_deref().and_then(editor::Editor::deadline);
+            let dock = (pin.dock_redraw && !pin.redraw)
+                .then(|| pin.dock.as_ref()?.next_frame())
+                .flatten();
+            toast
+                .into_iter()
+                .chain(cutting)
+                .chain(stalled)
+                .chain(editor)
+                .chain(dock)
         });
         repeats
             .chain(frames)

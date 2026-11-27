@@ -18,8 +18,8 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
     protocol::{
         wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
-        wl_data_offer, wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
+        wl_data_offer, wl_data_source, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat,
+        wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     },
 };
 use wayland_protocols::{
@@ -127,6 +127,7 @@ dispatch!(
                             repeat_rate: 0,
                             repeat_delay: 0,
                             repeating: None,
+                            notches: 0.0,
                             serial: 0,
                             data_device,
                             offer: None,
@@ -205,7 +206,7 @@ dispatch!(
 
 dispatch!(xdg_toplevel::XdgToplevel, u64, |state, _, event, id, _| {
     match event {
-        xdg_toplevel::Event::Close => state.close_pin(*id),
+        xdg_toplevel::Event::Close => state.request_close(*id),
         xdg_toplevel::Event::ConfigureBounds { width, height } if width > 0 && height > 0 => {
             if let Some(pin) = state.pins.get_mut(id).filter(|pin| !pin.configured) {
                 pin.bounds = (width, height);
@@ -298,11 +299,12 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
         } => {
             let (old, origin) = (seat.position, origin(&state.pins, seat));
             seat.position = (surface_x + origin.0, surface_y + origin.1);
-            let (pin, dragging, position) = (seat.pin, seat.dragging, seat.position);
+            let (pin, dragging, position, mods) =
+                (seat.pin, seat.dragging, seat.position, mods(seat));
             if let Some(id) = pin
                 && state.editing(id)
             {
-                state.edit_motion(id, position);
+                state.edit_motion(id, position, mods);
             } else if dragging && let Some(pin) = pin.and_then(|id| state.pins.get_mut(&id)) {
                 pin.pan((position.0 - old.0, position.1 - old.1));
             }
@@ -317,15 +319,15 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
             let Some(id) = seat.pin else {
                 return;
             };
-            let (position, wl) = (seat.position, seat.wl.clone());
+            let (position, wl, (shift, _)) = (seat.position, seat.wl.clone(), mods(seat));
             let pressed = pressed == wl_pointer::ButtonState::Pressed;
             let editing = state.editing(id);
             match button {
                 0x110 if !pressed => {
                     state.seats.get_mut(name).unwrap().dragging = false;
-                    state.edit_release(id);
+                    state.edit_release(id, position);
                 }
-                0x110 if editing && state.edit_press(id, position) => {}
+                0x110 if editing && state.edit_press(id, position, shift) => {}
                 0x110 => {
                     if let Some(pin) = state.pins.get_mut(&id) {
                         if pin.inspect {
@@ -340,7 +342,7 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
                     }
                 }
                 0x111 if pressed && editing => state.edit_back(id),
-                0x111 if pressed => state.close_pin(id),
+                0x111 if pressed => state.request_close(id),
                 _ => {}
             }
         }
@@ -358,6 +360,27 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
         } => seat.scroll.value += value,
         wl_pointer::Event::Frame => {
             let scroll = std::mem::take(&mut seat.scroll);
+            if let Some(id) = seat
+                .pin
+                .filter(|id| state.pins.get(id).is_some_and(Pin::editing))
+            {
+                // Smooth scrolling steps once per wheel detent's worth of distance.
+                let steps = if scroll.steps != 0 {
+                    seat.notches = 0.0;
+                    scroll.steps
+                } else {
+                    seat.notches += scroll.value / 15.0;
+                    let whole = seat.notches.trunc();
+                    seat.notches -= whole;
+                    whole as i32
+                };
+                let (position, (shift, _)) = (seat.position, mods(seat));
+                if steps != 0 {
+                    state.edit_scroll(id, position, steps, shift);
+                    state.update_cursor(*name);
+                }
+                return;
+            }
             if scroll.value != 0.0
                 && let Some(pin) = seat.pin.and_then(|id| state.pins.get_mut(&id))
                 && !pin.editing()
@@ -430,8 +453,11 @@ dispatch!(wl_keyboard::WlKeyboard, u32, |state, _, event, name, qh| {
             seat.key_pin = surface.data::<u64>().copied();
         }
         wl_keyboard::Event::Leave { .. } => {
-            seat.key_pin = None;
             seat.repeating = None;
+            // A held compare key would otherwise stay down.
+            if let Some(id) = seat.key_pin.take() {
+                state.compare(id, false);
+            }
         }
         wl_keyboard::Event::Key {
             serial,
@@ -441,8 +467,15 @@ dispatch!(wl_keyboard::WlKeyboard, u32, |state, _, event, name, qh| {
         } => {
             seat.serial = serial;
             if pressed == wl_keyboard::KeyState::Released {
-                if seat.repeating.is_some_and(|(held, _, _)| held == key) {
+                if seat.repeating.is_some_and(|(held, ..)| held == key) {
                     seat.repeating = None;
+                }
+                let symbol = (seat.keys.as_ref())
+                    .and_then(|keys| Some(keys.key_get_one_sym(key.checked_add(8)?.into()).raw()));
+                if let (Some(id), Some(symbol)) = (seat.key_pin, symbol)
+                    && state.editing(id)
+                {
+                    state.edit_key_release(id, symbol);
                 }
             } else if let Some(id) = seat.key_pin {
                 let symbol = seat.keys.as_ref().and_then(|keys| {
@@ -467,13 +500,19 @@ dispatch!(wl_keyboard::WlKeyboard, u32, |state, _, event, name, qh| {
                     if repeats {
                         seat.repeating = None;
                     }
-                    if matches!(symbol, keysyms::KEY_Left | keysyms::KEY_Right)
-                        && repeats
+                    if matches!(
+                        symbol,
+                        keysyms::KEY_Left
+                            | keysyms::KEY_Right
+                            | keysyms::KEY_Up
+                            | keysyms::KEY_Down
+                    ) && repeats
                         && seat.repeat_rate > 0
                     {
                         seat.repeating = Some((
                             key,
                             symbol,
+                            mods.1,
                             Instant::now() + Duration::from_millis(seat.repeat_delay as u64),
                         ));
                     }
@@ -555,6 +594,18 @@ delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(App: ignore wl_compositor::WlCompositor);
 delegate_noop!(App: wl_subcompositor::WlSubcompositor);
 delegate_noop!(App: wl_subsurface::WlSubsurface);
+delegate_noop!(App: ignore wl_region::WlRegion);
+dispatch!(
+    wl_callback::WlCallback,
+    hud::DockOf,
+    |state, callback, _, dock, _| {
+        if let Some(dock) = state.pins.get_mut(&dock.0).and_then(|p| p.dock.as_mut())
+            && dock.callback.as_ref().is_some_and(|(c, _)| c == callback)
+        {
+            dock.callback = None;
+        }
+    }
+);
 dispatch!(wl_surface::WlSurface, u64, |state, _, event, id, _| {
     if let wl_surface::Event::PreferredBufferScale { factor } = event
         && let Some(pin) = state.pins.get_mut(id)
@@ -581,11 +632,19 @@ delegate_noop!(App: wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 fn origin(pins: &BTreeMap<u64, Pin>, seat: &Seat) -> (f64, f64) {
     match seat.pin.and_then(|id| pins.get(&id)).filter(|_| seat.dock) {
         Some(pin) => {
-            let (x, y, _) = pin.dock_rect();
+            let (x, y) = pin.dock_origin();
             (f64::from(x), f64::from(y))
         }
         None => (0.0, 0.0),
     }
+}
+
+/// Whether Shift and Alt are held on `seat`.
+fn mods(seat: &Seat) -> (bool, bool) {
+    seat.keys.as_ref().map_or((false, false), |keys| {
+        let active = |name| keys.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
+        (active(xkb::MOD_NAME_SHIFT), active(xkb::MOD_NAME_ALT))
+    })
 }
 
 impl App {

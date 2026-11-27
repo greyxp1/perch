@@ -285,7 +285,7 @@ impl EditState {
     }
 
     /// How much the straightened image is enlarged so that it fills `frame`.
-    fn zoom(&self, (w, h): (u32, u32)) -> f64 {
+    pub fn zoom(&self, (w, h): (u32, u32)) -> f64 {
         let (sin, cos) = (f64::from(self.straighten()) / 10.0).to_radians().sin_cos();
         // The frame corners must stay inside the rotated image.
         cos + sin.abs() * (f64::from(w) / f64::from(h)).max(f64::from(h) / f64::from(w))
@@ -492,6 +492,12 @@ impl History {
         self.checkpoint();
         self.current = after;
         true
+    }
+    /// Returns to the last checkpoint and drops it, discarding direct changes since then.
+    pub fn rollback(&mut self) {
+        if let Some(state) = self.undo.pop() {
+            self.current = state;
+        }
     }
     /// Steps back to the last different state, returning whether one existed.
     pub fn undo(&mut self) -> bool {

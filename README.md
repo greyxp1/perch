@@ -15,12 +15,15 @@ Your compositor must support xdg-shell v4 and viewporter.
 - Home: fit the image
 - End: show at original size
 - Ctrl+C: copy the image
-- E: toggle editing, with a dock below the image and keys to crop and resize (C
-  or Z), rotate (R and Shift+R), flip (H and V), remove the background of the
-  cropped area (B), adjust tone (T) and export (X)
-- While editing, Enter applies a crop, Escape or right click cancels or leaves,
-  Ctrl+Z and Ctrl+Shift+Z undo and redo, Ctrl+S saves a copy next to the image
-  and Ctrl+Shift+S overwrites it
+- E: toggle editing, with a dock below the image and tabs to adjust tone (T),
+  crop and straighten (C or Z), resize (S), cut out the background (B) and export
+  (X), where pressing B again removes the background of the cropped area
+- While editing, R and Shift+R rotate, H and V flip, holding Space shows the
+  original, the arrows step the slider or nudge the crop box, Escape or right
+  click cancels a drag or leaves, Ctrl+Z and Ctrl+Shift+Z undo and redo, Ctrl+S
+  saves a copy next to the image and Ctrl+Shift+S overwrites it
+- Shift drags sliders finely and keeps the crop shape, Alt crops from the center,
+  and a double click resets a slider
 
 ## Usage
 
