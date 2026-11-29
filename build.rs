@@ -8,6 +8,7 @@ fn main() {
         "libtiff-4",
         "libjpeg",
         "libwebpdecoder",
+        "lcms2",
     ];
     let mut bindings = bindgen::Builder::default()
         .header_contents(
@@ -30,7 +31,7 @@ fn main() {
         if library == "libheif" {
             config.atleast_version("1.23.1");
         }
-        let library = config.statik(true).probe(library).unwrap();
+        let library = config.probe(library).unwrap();
         for path in library.include_paths {
             bindings = bindings.clang_arg(format!("-I{}", path.display()));
         }
@@ -47,13 +48,6 @@ fn main() {
         .write_to_file(PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("codecs.rs"))
         .unwrap();
 
-    if let Some(path) = std::env::var_os("PERCH_CXX_LIB") {
-        println!("cargo:rustc-link-search=native={}", path.to_string_lossy());
-    }
-    println!("cargo:rustc-link-lib=static=stdc++");
-    // HEVC CPU dispatch needs GCC helpers after the codec archives.
-    println!("cargo:rustc-link-arg=-lgcc");
     println!("cargo:rustc-link-arg=-Wl,-z,pack-relative-relocs");
-    println!("cargo:rerun-if-env-changed=PERCH_CXX_LIB");
     println!("cargo:rerun-if-changed=build.rs");
 }
