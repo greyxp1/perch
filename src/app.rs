@@ -1,6 +1,6 @@
 use crate::{
     document::{Input, Source, View, fit_in, fit_zoom, scaled, view},
-    ipc,
+    server,
     shm::Frame,
 };
 use std::{
@@ -218,7 +218,7 @@ impl Drop for Pin {
     }
 }
 enum PendingState {
-    Queued(Arc<ipc::Request>),
+    Queued(Arc<server::Request>),
     Decoding,
     // Member pins and how many still lack their first buffer.
     Rendering(Vec<u64>, usize),
@@ -254,7 +254,7 @@ impl App {
         self.next_id += 1;
         id
     }
-    fn open_images(&mut self, request: ipc::Request, fd: OwnedFd) {
+    fn open_images(&mut self, request: server::Request, fd: OwnedFd) {
         let id = self.id();
         self.pending.insert(
             id,
@@ -352,7 +352,7 @@ impl App {
     }
     fn fail_request(&mut self, id: u64) {
         if let Some(pending) = self.pending.remove(&id) {
-            let _ = ipc::reply(&pending.fd, false);
+            let _ = server::reply(&pending.fd, false);
             if let PendingState::Rendering(ids, _) = &pending.state {
                 for &pin in ids {
                     self.remove_pin(pin);
@@ -628,7 +628,7 @@ impl App {
                         }
                     }
                 }
-                let _ = ipc::reply(&pending.fd, true);
+                let _ = server::reply(&pending.fd, true);
             }
         }
         self.preload(id);

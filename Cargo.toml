@@ -5,6 +5,14 @@ edition = "2024"
 license = "MIT"
 description = "Tiny native Wayland image pinning daemon"
 
+[[bin]]
+name = "perch"
+path = "src/main.rs"
+
+[[bin]]
+name = "perch-daemon"
+path = "src/daemon.rs"
+
 [dependencies]
 image = { version = "0.25.10", default-features = false, features = ["exr", "ff", "avif-native", "jpeg", "webp", "tiff", "gif", "bmp", "ico", "pnm", "qoi", "tga", "hdr"] }
 image-extras = "0.1.1"

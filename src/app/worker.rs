@@ -33,7 +33,7 @@ pub(super) enum Step {
     Restart,
 }
 pub(super) enum Action {
-    Open(Arc<crate::ipc::Request>),
+    Open(Arc<crate::server::Request>),
     Load(Input),
     Render {
         source: Arc<Source>,

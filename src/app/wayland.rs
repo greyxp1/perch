@@ -1,5 +1,5 @@
 use super::{App, Seat, Shape, Work, worker::Worker};
-use crate::{Result, document::Source, ipc, shm::Frame};
+use crate::{Result, document::Source, server, shm::Frame};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
@@ -552,7 +552,7 @@ pub fn run() -> Result<()> {
         return Err("required Wayland protocols are unavailable".into());
     }
     app.worker = Some(Worker::new(!app.abgr)?);
-    let server = ipc::server().map_err(|e| format!("cannot create daemon socket: {e}"))?;
+    let server = server::server().map_err(|e| format!("cannot create daemon socket: {e}"))?;
     let mut clients = Vec::<OwnedFd>::new();
     loop {
         queue.dispatch_pending(&mut app)?;
@@ -582,7 +582,7 @@ pub fn run() -> Result<()> {
             ),
             PollFd::from_borrowed_fd(
                 server.as_fd(),
-                if clients.len() + app.pending.len() < ipc::MAX_CLIENTS {
+                if clients.len() + app.pending.len() < server::MAX_CLIENTS {
                     PollFlags::IN
                 } else {
                     PollFlags::empty()
@@ -642,19 +642,19 @@ pub fn run() -> Result<()> {
             let result = if event.intersects(PollFlags::ERR | PollFlags::NVAL) {
                 Err("client disconnected".into())
             } else {
-                ipc::receive(&clients[index])
+                server::receive(&clients[index])
             };
             match result {
                 Ok(None) => {}
                 Ok(Some(images)) => app.open_images(images, clients.remove(index)),
                 Err(error) => {
                     eprintln!("perch: {error}");
-                    let _ = ipc::reply(&clients.remove(index), false);
+                    let _ = server::reply(&clients.remove(index), false);
                 }
             }
         }
         if events[1].contains(PollFlags::IN) {
-            match ipc::accept(&server) {
+            match server::accept(&server) {
                 Ok(fd) => clients.push(fd),
                 Err(Errno::AGAIN | Errno::INTR | Errno::ACCESS) => {}
                 Err(e) => return Err(e.into()),
