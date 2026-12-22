@@ -33,6 +33,13 @@ impl Pixels {
             Some(format @ (ImageFormat::Jpeg | ImageFormat::WebP)) => {
                 Self::native(reader, format, limit, 1920, cancelled)
             }
+            // The image crate detects DDS itself, which bypasses the hook of image-extras.
+            Some(ImageFormat::Dds) => {
+                let mut decoder = image_extras::dds::DdsDecoder::new(reader)?;
+                decoder.set_limits(limits(limit))?;
+                check_budget(&decoder, limit)?;
+                Self::decoded(decoder)
+            }
             Some(format) => Self::decode(reader, format, limit),
             None => {
                 {
