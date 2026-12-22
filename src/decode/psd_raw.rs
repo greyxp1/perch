@@ -2,7 +2,8 @@ use crate::{Result, codec_ffi::*, color::Profile, shm::Pixels};
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     fs::File,
-    io::Read,
+    io::{Read, Seek},
+    os::fd::IntoRawFd,
     ptr::{NonNull, null_mut},
     sync::Once,
 };
@@ -11,6 +12,7 @@ handle! {
     Raw(libraw_data_t) = libraw_close;
     RawImage(libraw_processed_image_t) = libraw_dcraw_clear_mem;
     Wand(MagickWand) = DestroyMagickWand;
+    Stream(libc::FILE) = libc::fclose;
 }
 
 unsafe extern "C" fn raw_progress(
@@ -48,9 +50,14 @@ fn srgb_profile() -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn photoshop(path: &CStr, pixels: &mut Pixels, cancel: &dyn Fn() -> bool) -> Result<()> {
+fn photoshop(file: File, pixels: &mut Pixels, cancel: &dyn Fn() -> bool) -> Result<()> {
     static INIT: Once = Once::new();
     INIT.call_once(|| unsafe { MagickWandGenesis() });
+    // ImageMagick rejects paths to unlinked files, which hold piped images.
+    let stream = Stream(
+        NonNull::new(unsafe { libc::fdopen(file.into_raw_fd(), c"rb".as_ptr()) })
+            .ok_or("could not open Photoshop file")?,
+    );
     let wand = Wand(
         NonNull::new(unsafe { NewMagickWand() }).ok_or("could not allocate Photoshop decoder")?,
     );
@@ -60,7 +67,10 @@ fn photoshop(path: &CStr, pixels: &mut Pixels, cancel: &dyn Fn() -> bool) -> Res
     let fail = "could not render Photoshop composite";
     unsafe {
         MagickSetProgressMonitor(handle, Some(photoshop_progress), context);
-        if MagickReadImage(handle, path.as_ptr()) == 0 {
+        // The first image is the saved composite, which skips decoding the layers.
+        if MagickSetFilename(handle, c"PSD:[0]".as_ptr()) == 0
+            || MagickReadImageFile(handle, stream.0.as_ptr().cast()) == 0
+        {
             return Err(fail.into());
         }
         MagickSetFirstIterator(handle);
@@ -160,7 +170,6 @@ fn camera_raw(path: &CStr, limit: usize, cancel: &dyn Fn() -> bool) -> Result<Op
 pub fn load(mut file: File, limit: usize, cancel: &dyn Fn() -> bool) -> Result<Option<Pixels>> {
     let mut header = [0; 26];
     let length = file.read(&mut header)?;
-    let path = crate::fd_path(&file);
     if length == header.len() && &header[..4] == b"8BPS" {
         let version = u16::from_be_bytes(header[4..6].try_into()?);
         if !matches!(version, 1 | 2) {
@@ -172,14 +181,11 @@ pub fn load(mut file: File, limit: usize, cancel: &dyn Fn() -> bool) -> Result<O
             return Err("image exceeds the decoded memory budget".into());
         }
         let mut pixels = Pixels::new(w.try_into()?, h.try_into()?)?;
-        photoshop(
-            &CString::new(format!("PSD:{path}[0]"))?,
-            &mut pixels,
-            cancel,
-        )?;
+        file.rewind()?;
+        photoshop(file, &mut pixels, cancel)?;
         Ok(Some(pixels))
     } else {
-        camera_raw(&CString::new(path)?, limit, cancel)
+        camera_raw(&CString::new(crate::fd_path(&file))?, limit, cancel)
     }
 }
 

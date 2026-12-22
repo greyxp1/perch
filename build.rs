@@ -16,11 +16,12 @@ fn main() {
             "#include <libraw/libraw.h>\n#include <MagickWand/MagickWand.h>\n#include <lcms2.h>\n#include <webp/decode.h>\n#include <tiffio.h>\n#include <stdio.h>\n#include <jpeglib.h>\nenum PerchCmsFormat { RGBA8 = TYPE_RGBA_8, GRAY8 = TYPE_GRAY_8, CMYK8 = TYPE_CMYK_8 };",
         )
         .allowlist_function("libraw_(init|open_file|close|unpack|set_progress_handler|dcraw_(process|make_mem_image|clear_mem))")
-        .allowlist_function("(New|Destroy)MagickWand|Magick(WandGenesis|SetProgressMonitor|ReadImage|SetFirstIterator|GetImage(Width|Height|Profile)|RelinquishMemory|ProfileImage|TransformImageColorspace|ExportImagePixels)")
+        .allowlist_function("(New|Destroy)MagickWand|Magick(WandGenesis|Set(Filename|ProgressMonitor)|ReadImageFile|SetFirstIterator|GetImage(Width|Height|Profile)|RelinquishMemory|ProfileImage|TransformImageColorspace|ExportImagePixels)")
         .allowlist_function("cms(Create_sRGBProfile|SaveProfileToMem|CloseProfile|OpenProfileFromMem|GetColorSpace|CreateTransform|DeleteTransform|DoTransform)")
         .allowlist_function("jpeg_(CreateDecompress|destroy_decompress|std_error|mem_src|save_markers|read_(header|icc_profile|scanlines)|start_decompress|(crop|skip)_scanline[s]?)")
         .allowlist_function("TIFF(Close|FdOpen|(Get|Set)Field|CurrentDirOffset|SetSubDirectory|ReadDirectory|IsTiled|IsCODECConfigured|GetStrile(Offset|ByteCount)|ReadScanline|RGBAImageOK|ReadRGBA(ImageOriented|StripExt|TileExt))")
         .allowlist_type("PerchCmsFormat")
+        .opaque_type("_IO_FILE")
         .allowlist_var("JPEG_(LIB_VERSION|APP0)|INTENT_RELATIVE_COLORIMETRIC")
         .override_abi(bindgen::Abi::CUnwind, "jpeg_.*")
         .allowlist_function("WebP(InitDecoderConfigInternal|GetFeaturesInternal|Decode|FreeDecBuffer)")
