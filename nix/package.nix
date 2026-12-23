@@ -2,7 +2,6 @@
   dav1d,
   dejavu_fonts,
   imagemagick,
-  lcms2,
   lib,
   libheif,
   libjpeg,
@@ -34,7 +33,6 @@ rustPlatform.buildRustPackage {
   buildInputs = [
     dav1d
     imagemagick
-    lcms2
     libheif
     libjpeg
     libraw

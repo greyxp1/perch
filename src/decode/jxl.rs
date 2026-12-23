@@ -51,9 +51,7 @@ impl JxlFrames {
                 jxl_oxide::InitializeResult::Initialized(image) => break image,
             }
         };
-        if u64::from(image.width()) * u64::from(image.height()) > limit as u64 / 4 {
-            return Err("image exceeds the decoded memory budget".into());
-        }
+        crate::check_size((image.width(), image.height()), limit)?;
         image.set_cms(jxl_oxide::Moxcms);
         image.request_color_encoding(jxl_oxide::EnumColourEncoding::srgb(
             jxl_oxide::RenderingIntent::Relative,

@@ -1,8 +1,8 @@
 use crate::{Result, shm::Pixels};
 use image::{
     DynamicImage, Frame, Frames, ImageDecoder, ImageError, ImageFormat, ImageReader,
-    error::{DecodingError, ImageFormatHint},
-    metadata::{LoopCount, Orientation},
+    error::{DecodingError, ImageFormatHint, UnsupportedErrorKind},
+    metadata::LoopCount,
 };
 use std::{
     fs::File,
@@ -19,7 +19,6 @@ pub mod psd_raw;
 mod tiff;
 
 pub use self::tiff::Tiff;
-pub use jpeg_webp::webp_info;
 
 impl Pixels {
     pub fn load(
@@ -40,17 +39,16 @@ impl Pixels {
                 check_budget(&decoder, limit)?;
                 Self::decoded(decoder)
             }
-            Some(format) => Self::decode(reader, format, limit),
+            Some(format) => Self::decoded(decoder(reader, Some(format), limit)?),
             None => {
-                {
-                    match decoder(&mut reader, None, limit) {
-                        Ok(decoder) => return Self::decoded(decoder),
-                        Err(error) if error.downcast_ref::<image::ImageError>().is_some_and(|e| {
-                            matches!(e, image::ImageError::Unsupported(u)
-                                if matches!(u.kind(), image::error::UnsupportedErrorKind::Format(image::error::ImageFormatHint::Unknown)))
+                match decoder(&mut reader, None, limit) {
+                    Ok(decoder) => return Self::decoded(decoder),
+                    Err(error)
+                        if error.downcast_ref::<ImageError>().is_some_and(|e| {
+                            matches!(e, ImageError::Unsupported(u) if matches!(u.kind(),
+                            UnsupportedErrorKind::Format(ImageFormatHint::Unknown)))
                         }) => {}
-                        Err(error) => return Err(error),
-                    }
+                    Err(error) => return Err(error),
                 }
                 {
                     let extension = path
@@ -113,9 +111,7 @@ impl Pixels {
                 });
                 let tree = resvg::usvg::Tree::from_data(&bytes, &options)?;
                 let size = tree.size().to_int_size();
-                if u64::from(size.width()) * u64::from(size.height()) > limit as u64 / 4 {
-                    return Err("SVG exceeds the decoded memory budget".into());
-                }
+                crate::check_size((size.width(), size.height()), limit)?;
                 let mut pixels = Self::new(size.width().try_into()?, size.height().try_into()?)?;
                 let mut pixmap = resvg::tiny_skia::PixmapMut::from_bytes(
                     &mut pixels.mapping,
@@ -128,29 +124,11 @@ impl Pixels {
             }
         }
     }
-    fn decode(mut reader: impl BufRead + Seek, format: ImageFormat, limit: usize) -> Result<Self> {
-        if format == ImageFormat::Tiff {
-            if let Some(pixels) = Self::tiff_rgb8(&mut reader, limit)? {
-                return Ok(pixels);
-            }
-            reader.rewind()?;
-        }
-        Self::decoded(decoder(reader, Some(format), limit)?)
-    }
-
     fn decoded(mut decoder: impl ImageDecoder) -> Result<Self> {
         let orientation = decoder.orientation()?;
         let profile = decoder.icc_profile()?;
-        let image = DynamicImage::from_decoder(decoder)?;
-        Self::oriented_raster(image, profile.as_deref(), orientation)
-    }
-
-    fn oriented_raster(
-        image: DynamicImage,
-        profile: Option<&[u8]>,
-        orientation: Orientation,
-    ) -> Result<Self> {
-        let mut image = crate::color::convert(image, profile)?;
+        let transform = crate::color::Transform::new(profile.as_deref())?;
+        let mut image = crate::color::convert(DynamicImage::from_decoder(decoder)?, transform)?;
         image.apply_orientation(orientation);
         let mut pixels = Self::raster(image)?;
         pixels.orientation = orientation;
@@ -180,11 +158,14 @@ pub fn decoder<'a>(
 }
 
 fn check_budget(decoder: &impl ImageDecoder, limit: usize) -> Result<()> {
-    let (w, h) = decoder.dimensions();
-    if decoder.total_bytes() > limit as u64 || u64::from(w) * u64::from(h) > limit as u64 / 4 {
-        return Err("image exceeds the decoded memory budget".into());
-    }
-    Ok(())
+    // Samples wider than RGBA8 count at their decoded size.
+    let bytes = decoder
+        .total_bytes()
+        .div_ceil(4)
+        .try_into()
+        .unwrap_or(u32::MAX);
+    crate::check_size((bytes, 1), limit)?;
+    crate::check_size(decoder.dimensions(), limit)
 }
 
 #[derive(Clone, Copy)]

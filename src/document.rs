@@ -16,7 +16,7 @@ use image::{
 use rustix::fs::{self, Mode, OFlags};
 use std::{
     fs::File,
-    io::{BufReader, BufWriter, Read, Seek, Write},
+    io::{BufReader, BufWriter, Seek, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -97,6 +97,19 @@ pub struct View {
     pub span_width: f64,
     pub span_height: f64,
 }
+impl View {
+    /// All of an image of size `source` at `width` by `height` pixels.
+    fn whole(source: (u32, u32), (width, height): (u32, u32)) -> Self {
+        Self {
+            width,
+            height,
+            left: 0.0,
+            top: 0.0,
+            span_width: f64::from(source.0),
+            span_height: f64::from(source.1),
+        }
+    }
+}
 pub fn fit_in(source: (u32, u32), (w, h): (i32, i32), margin: f64) -> f64 {
     (f64::from(w) * margin / f64::from(source.0)).min(f64::from(h) * margin / f64::from(source.1))
 }
@@ -132,14 +145,7 @@ pub fn view(source: (u32, u32), size: (i32, i32), scale: i32) -> View {
     height = (height * ratio)
         .round()
         .clamp(1.0, (pixels / width as usize) as f64);
-    View {
-        width: width as u32,
-        height: height as u32,
-        left: 0.0,
-        top: 0.0,
-        span_width: f64::from(source.0),
-        span_height: f64::from(source.1),
-    }
+    View::whole(source, (width as u32, height as u32))
 }
 impl Source {
     pub fn load(
@@ -173,9 +179,7 @@ impl Source {
             if !native.tiled()
                 && u64::from(raw_size.0) * u64::from(raw_size.1) <= crate::RENDER_BYTES as u64 / 8
             {
-                if u64::from(raw_size.0) * u64::from(raw_size.1) > limit as u64 / 4 {
-                    return Err("image exceeds the decoded memory budget".into());
-                }
+                crate::check_size(raw_size, limit)?;
                 let orientation =
                     Orientation::from_exif(native.orientation().try_into().unwrap_or(1))
                         .unwrap_or(Orientation::NoTransforms);
@@ -192,9 +196,7 @@ impl Source {
             let mut pending = vec![(native.offset(), false)];
             let mut visited = std::collections::HashSet::from([native.offset()]);
             while let Some((offset, subifd)) = pending.pop() {
-                if cancelled() {
-                    return Err("image loading cancelled".into());
-                }
+                crate::check_live(cancelled)?;
                 native.seek(offset)?;
                 let (w, h) = native.dimensions()?;
                 if (levels.is_empty() || subifd || native.reduced())
@@ -247,20 +249,9 @@ impl Source {
         }
         let animated = match format {
             Some(ImageFormat::WebP) => {
-                let mut header = [0; 64];
-                let length = reader.read(&mut header)?;
-                let (size, animated) = match crate::decode::webp_info(&header[..length]) {
-                    Ok(info) => info,
-                    Err(_) => {
-                        reader.rewind()?;
-                        let decoder = image::codecs::webp::WebPDecoder::new(&mut reader)?;
-                        (decoder.dimensions(), decoder.has_animation())
-                    }
-                };
-                if u64::from(size.0) * u64::from(size.1) > limit as u64 / 4 {
-                    return Err("image exceeds the decoded memory budget".into());
-                }
-                animated.then_some(Playback::WebP)
+                let decoder = image::codecs::webp::WebPDecoder::new(&mut reader)?;
+                crate::check_size(decoder.dimensions(), limit)?;
+                decoder.has_animation().then_some(Playback::WebP)
             }
             Some(ImageFormat::Gif) => Some(Playback::Gif),
             _ => None,
@@ -407,14 +398,7 @@ impl Source {
     /// Writes the still image at its original size as an sRGB PNG.
     pub fn write_png(&self, output: impl Write, swap: bool) -> Result<()> {
         let (width, height) = self.size;
-        let view = View {
-            width,
-            height,
-            left: 0.0,
-            top: 0.0,
-            span_width: f64::from(width),
-            span_height: f64::from(height),
-        };
+        let view = View::whole(self.size, self.size);
         let frame = self.render(view, None, swap, &|| false)?;
         let mut rgba = frame.map()?.to_vec();
         if swap {
@@ -495,11 +479,12 @@ impl Source {
                 [0.0, 0.0, f64::from(frame.width), f64::from(frame.height)],
             ));
         }
-        let out = if reduce {
-            decoder.overview(raw, oriented(output, self.orientation), cancelled)?
+        let size = if reduce {
+            oriented(output, self.orientation)
         } else {
-            decoder.region(raw, cancelled)?
+            (raw.2 - raw.0, raw.3 - raw.1)
         };
+        let out = decoder.region(raw, size, cancelled)?;
         let frame = out.orient(self.orientation)?.freeze(swap)?;
         if let Some(cache) = cache.as_deref_mut() {
             *cache = Some(frame.clone());
@@ -520,12 +505,9 @@ pub fn neighbors(path: &Path) -> Vec<PathBuf> {
             p.is_file()
                 && (ImageFormat::from_path(p).is_ok()
                     || p.extension().is_some_and(|e| {
-                        e.eq_ignore_ascii_case("svg")
-                            || e.eq_ignore_ascii_case("svgz")
-                            || image::hooks::decoding_hook_registered(e)
-                            || crate::decode::psd_raw::extension(
-                                &e.to_string_lossy().to_ascii_lowercase(),
-                            )
+                        image::hooks::decoding_hook_registered(e)
+                            || (crate::decode::psd_raw::EXTENSIONS.iter())
+                                .any(|known| e.eq_ignore_ascii_case(known))
                     }))
         })
         .collect::<Vec<_>>();

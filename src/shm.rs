@@ -112,48 +112,24 @@ pub fn oriented((w, h): (u32, u32), orientation: Orientation) -> (u32, u32) {
 }
 
 pub fn expand_rgb(source: &[u8], target: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
-    // Detection gates the only instruction set extension used by this implementation.
-    let (read, write) = if is_x86_feature_detected!("ssse3") {
-        unsafe { expand_rgb_ssse3(source, target) }
-    } else {
-        (0, 0)
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let (read, write) = (0, 0);
-    for (source, target) in source[read..]
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .zip(target[write..].as_chunks_mut::<4>().0)
-    {
-        target.copy_from_slice(&[source[0], source[1], source[2], 255]);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "ssse3")]
-unsafe fn expand_rgb_ssse3(source: &[u8], target: &mut [u8]) -> (usize, usize) {
-    use std::arch::x86_64::{
-        _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_setr_epi8, _mm_shuffle_epi8,
-        _mm_storeu_si128,
-    };
-    let mask = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
-    let alpha = _mm_set1_epi32(0xff000000_u32 as i32);
-    let (mut read, mut write) = (0, 0);
-    while source.len() - read >= 16 && target.len() - write >= 16 {
-        // Each unaligned load/store fits its slice. Four source pixels consume 12 bytes.
-        unsafe {
-            let rgb = _mm_loadu_si128(source.as_ptr().add(read).cast());
-            _mm_storeu_si128(
-                target.as_mut_ptr().add(write).cast(),
-                _mm_or_si128(_mm_shuffle_epi8(rgb, mask), alpha),
-            );
+    #[inline(always)]
+    fn expand(source: &[u8], target: &mut [u8]) {
+        for (source, target) in (source.as_chunks::<3>().0.iter()).zip(target.as_chunks_mut().0) {
+            *target = [source[0], source[1], source[2], 255];
         }
-        read += 12;
-        write += 16;
     }
-    (read, write)
+    // The compiler needs AVX2 to vectorize this well.
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn expand_avx2(source: &[u8], target: &mut [u8]) {
+            expand(source, target);
+        }
+        if is_x86_feature_detected!("avx2") {
+            return unsafe { expand_avx2(source, target) };
+        }
+    }
+    expand(source, target);
 }
 
 pub struct Frame {

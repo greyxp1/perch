@@ -1100,7 +1100,6 @@ dependencies = [
  "png",
  "resvg",
  "rustix",
- "tiff",
  "wayland-client",
  "wayland-protocols",
  "xkbcommon",

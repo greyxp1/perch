@@ -1,9 +1,8 @@
-use crate::{
-    Result,
-    codec_ffi::{cmsCloseProfile, cmsCreate_sRGBProfile},
+use crate::Result;
+use moxcms::{
+    ColorProfile, DataColorSpace, Layout, RenderingIntent, Transform8BitExecutor, TransformOptions,
 };
-use moxcms::{ColorProfile, DataColorSpace, Layout, Transform8BitExecutor, TransformOptions};
-use std::{ffi::c_void, ptr::NonNull, sync::Arc};
+use std::sync::Arc;
 
 pub struct Transform {
     transform: Arc<Transform8BitExecutor>,
@@ -16,21 +15,29 @@ impl Transform {
             return Ok(None);
         };
         let profile = ColorProfile::new_from_slice(profile)?;
+        // CMYK must be transformed before its decoder converts the samples to RGB.
+        if profile.color_space == DataColorSpace::Cmyk {
+            return Err("embedded profile does not describe RGB or gray pixels".into());
+        }
         Self::profile(profile).map(Some)
     }
+    /// Transforms RGBA pixels, or CMYK ones for a CMYK profile.
     pub fn profile(profile: ColorProfile) -> Result<Self> {
-        let layout = match profile.color_space {
-            DataColorSpace::Rgb => Layout::Rgba,
-            DataColorSpace::Gray => Layout::GrayAlpha,
-            // CMYK must be transformed before its decoder converts the samples to RGB.
-            _ => return Err("embedded profile does not describe RGB or gray pixels".into()),
+        let (layout, rendering_intent) = match profile.color_space {
+            DataColorSpace::Rgb => (Layout::Rgba, RenderingIntent::default()),
+            DataColorSpace::Gray => (Layout::GrayAlpha, RenderingIntent::default()),
+            DataColorSpace::Cmyk => (Layout::Rgba, RenderingIntent::RelativeColorimetric),
+            _ => return Err("unsupported profile color space".into()),
         };
         Ok(Self {
             transform: profile.create_transform_8bit(
                 layout,
                 &ColorProfile::new_srgb(),
                 Layout::Rgba,
-                TransformOptions::default(),
+                TransformOptions {
+                    rendering_intent,
+                    ..Default::default()
+                },
             )?,
             gray: layout == Layout::GrayAlpha,
             source: Vec::new(),
@@ -90,10 +97,7 @@ pub fn apply_rows(
     Ok(())
 }
 
-pub fn convert(image: image::DynamicImage, profile: Option<&[u8]>) -> Result<image::DynamicImage> {
-    convert_with(image, Transform::new(profile)?)
-}
-pub fn convert_with(
+pub fn convert(
     image: image::DynamicImage,
     transform: Option<Transform>,
 ) -> Result<image::DynamicImage> {
@@ -104,14 +108,5 @@ pub fn convert_with(
         Ok(image::DynamicImage::ImageRgba8(rgba))
     } else {
         Ok(image)
-    }
-}
-
-handle! { pub(crate) Profile(c_void) = cmsCloseProfile; }
-impl Profile {
-    pub(crate) fn srgb() -> Result<Self> {
-        Ok(Self(
-            NonNull::new(unsafe { cmsCreate_sRGBProfile() }).ok_or("cannot create sRGB profile")?,
-        ))
     }
 }

@@ -34,6 +34,20 @@ use std::{os::fd::AsRawFd, process::ExitCode};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const RENDER_BYTES: usize = 256 * 1024 * 1024;
 
+/// Rejects images whose RGBA pixels exceed `limit` bytes.
+fn check_size((w, h): (u32, u32), limit: usize) -> Result<()> {
+    if u64::from(w) * u64::from(h) > limit as u64 / 4 {
+        return Err("image exceeds the decoded memory budget".into());
+    }
+    Ok(())
+}
+fn check_live(cancelled: &dyn Fn() -> bool) -> Result<()> {
+    if cancelled() {
+        return Err("image loading cancelled".into());
+    }
+    Ok(())
+}
+
 fn fd_path(file: &impl AsRawFd) -> String {
     format!("/proc/self/fd/{}", file.as_raw_fd())
 }

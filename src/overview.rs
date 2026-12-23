@@ -50,10 +50,7 @@ fn write_row(output: &mut [u8], sums: &[[f64; 4]]) {
 }
 impl Overview {
     // Ordered mode requires complete scanlines, so finished accumulation rows can be reused.
-    pub fn new(rect: (u32, u32, u32, u32), size: (u32, u32), ordered: bool) -> Result<Self> {
-        if rect.0 >= rect.2 || rect.1 >= rect.3 || size.0 == 0 || size.1 == 0 {
-            return Err("invalid overview dimensions".into());
-        }
+    fn new(rect: (u32, u32, u32, u32), size: (u32, u32), ordered: bool) -> Result<Self> {
         let len = (size.0 as usize)
             .checked_mul(if ordered { 1 } else { size.1 as usize })
             .ok_or("overview is too large")?;
@@ -107,7 +104,7 @@ impl Overview {
             }
         }
     }
-    pub fn row(&mut self, x: u32, y: u32, pixels: &[u8]) -> Result<()> {
+    fn row(&mut self, x: u32, y: u32, pixels: &[u8]) -> Result<()> {
         if y < self.rect.1 || y >= self.rect.3 || pixels.is_empty() {
             return Ok(());
         }
@@ -119,8 +116,7 @@ impl Overview {
             self.mixed(x, y, pixels.as_chunks().0)
         }
     }
-    /// Accumulates a row within the overview rows without checking whether it is uniform.
-    pub fn mixed(&mut self, x: u32, y: u32, pixels: &[[u8; 4]]) -> Result<()> {
+    fn mixed(&mut self, x: u32, y: u32, pixels: &[[u8; 4]]) -> Result<()> {
         let (left, top, right, bottom) = self.rect;
         let (l, r) = (
             x.max(left),
@@ -178,7 +174,7 @@ impl Overview {
         }
         Ok(())
     }
-    pub fn finish(self) -> Result<Pixels> {
+    fn finish(self) -> Result<Pixels> {
         match self.sums {
             Sums::Canvas(sums) => {
                 let mut out = Pixels::new(self.size.0.try_into()?, self.size.1.try_into()?)?;
@@ -250,10 +246,9 @@ impl Rasterizer {
     pub fn pixel(&mut self, x: u32, y: u32, pixel: [u8; 4]) -> Result<()> {
         if let Self::Reduced(overview) = self {
             overview.solid((x, y, x + 1, y + 1), pixel);
-            Ok(())
-        } else {
-            self.row(x, y, &pixel)
+            return Ok(());
         }
+        self.row(x, y, &pixel)
     }
     pub fn finish(self) -> Result<Pixels> {
         match self {

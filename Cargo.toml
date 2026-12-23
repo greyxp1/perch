@@ -19,7 +19,6 @@ image-extras = "0.1.1"
 libheif-sys = { version = "5.3.1", features = ["v1_23"] }
 jxl-oxide = { version = "0.12.6", features = ["moxcms"] }
 resvg = "0.48.1"
-tiff = "0.11.3"
 fast_image_resize = { version = "6", features = ["only_u8x4"] }
 memmap2 = "0.9"
 moxcms = "0.8.1"

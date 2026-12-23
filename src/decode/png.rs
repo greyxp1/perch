@@ -10,36 +10,17 @@ impl Pixels {
         limit: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(Self, bool)> {
-        let mut png = Png::open(reader, limit)?;
+        let png = Png::open(reader, limit)?;
         let (width, height, _) = png.header();
-        let area = u64::from(width) * u64::from(height);
-        let rotated = png
-            .reader
-            .info()
-            .exif_metadata
-            .as_deref()
-            .and_then(Orientation::from_exif_chunk)
-            .is_some_and(|o| o != Orientation::NoTransforms);
-        if area > limit as u64 / if rotated { 12 } else { 4 } {
-            return Err("image exceeds the decoded memory budget".into());
-        }
         let animated = png.reader.info().animation_control.is_some();
-        if area > crate::RENDER_BYTES as u64 / 8 {
-            let size = crate::overview::fit((width, height), 2048);
-            let pixels = Self::png_stream(png, (0, 0, width, height), size, cancelled)?;
-            return Ok((pixels, animated));
-        }
-        let mut pixels = Self::new(width.try_into()?, height.try_into()?)?;
-        png.decode(&mut pixels.mapping, cancelled)?;
-        let orientation = png.orientation()?;
-        if orientation != Orientation::NoTransforms && area > limit as u64 / 12 {
-            return Err("image exceeds the decoded memory budget".into());
-        }
-        pixels.apply_color(png.color()?, false)?;
-        if !png.opaque() {
-            pixels.premultiply()?;
-        }
-        Ok((pixels.orient(orientation)?, animated))
+        crate::check_size((width, height), limit)?;
+        let size = if u64::from(width) * u64::from(height) > crate::RENDER_BYTES as u64 / 8 {
+            crate::overview::fit((width, height), 2048)
+        } else {
+            (width, height)
+        };
+        let pixels = Self::png_stream(png, (0, 0, width, height), size, limit, cancelled)?;
+        Ok((pixels, animated))
     }
     pub fn png_region(
         reader: impl BufRead + Seek,
@@ -53,15 +34,22 @@ impl Pixels {
         if (width, height) != expected {
             return Err("image changed while open".into());
         }
-        Self::png_stream(png, rect, size, cancelled)
+        Self::png_stream(png, rect, size, usize::MAX, cancelled)
     }
     fn png_stream<R: BufRead + Seek>(
         mut png: Png<R>,
         rect: (u32, u32, u32, u32),
         size: (u32, u32),
+        limit: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self> {
         let (width, height, interlaced) = png.header();
+        // Orienting holds up to three copies of the pixels.
+        let check_orientation = |orientation| match orientation {
+            Orientation::NoTransforms => Ok(()),
+            _ => crate::check_size((width, height), limit / 3),
+        };
+        check_orientation(png.orientation())?;
         let mut color = png.color()?;
         let mut raster = Rasterizer::new(rect, size, !interlaced)?;
         let len = (width as usize)
@@ -71,12 +59,24 @@ impl Pixels {
         row.try_reserve_exact(len)?;
         row.resize(len, 0);
         let alpha = (!png.opaque()).then(MulDiv::default);
+        // Whole images decode in place, except that Adam7 passes need a scratch row.
+        let canvas = if !interlaced && rect == (0, 0, width, height) {
+            raster.pixels_mut().map(|p| p.mapping.as_mut_ptr())
+        } else {
+            None
+        };
+        let mut rows = 0;
         loop {
-            if cancelled() {
-                return Err("image loading cancelled".into());
-            }
+            crate::check_live(cancelled)?;
+            let row = match canvas {
+                Some(canvas) if rows < height as usize => unsafe {
+                    std::slice::from_raw_parts_mut(canvas.add(rows * len), len)
+                },
+                _ => &mut row[..],
+            };
+            rows += 1;
             // Adam7 supplies contiguous samples at a fixed horizontal stride on each pass.
-            let Some((y, start, step)) = png.row(&mut row)? else {
+            let Some((y, start, step)) = png.row(row)? else {
                 break;
             };
             if (rect.1..rect.3).contains(&y) {
@@ -92,17 +92,19 @@ impl Pixels {
                         alpha.multiply_alpha_inplace(&mut image)?;
                     }
                     let x = start + first * step;
-                    if step == 1 {
-                        raster.row(x, y, data)?;
-                    } else {
+                    if step > 1 {
                         for (sample, &pixel) in data.as_chunks::<4>().0.iter().enumerate() {
                             raster.pixel(x + sample as u32 * step, y, pixel)?;
                         }
+                    } else if canvas.is_none() {
+                        raster.row(x, y, data)?;
                     }
                 }
             }
         }
-        let orientation = png.orientation()?;
+        png.finish()?;
+        let orientation = png.orientation();
+        check_orientation(orientation)?;
         let mut pixels = raster.finish()?;
         pixels.original_size = (width, height);
         pixels.orient(orientation)
@@ -174,37 +176,6 @@ impl<R: BufRead + Seek> Png<R> {
                 png::ColorType::Rgb | png::ColorType::Grayscale | png::ColorType::Indexed
             )
     }
-    /// Decodes the first frame row by row so cancellation can stop it.
-    fn decode(&mut self, pixels: &mut [u8], cancelled: &dyn Fn() -> bool) -> Result<()> {
-        let color = self.reader.output_color_type().0;
-        let info = self.reader.info();
-        let stride = (self.reader.output_line_size(info.width)).ok_or("PNG row is too large")?;
-        // Adam7 passes decode into a scratch row, while plain rows decode in place.
-        let mut pass = vec![0; if info.interlaced { stride } else { 0 }];
-        let mut y = 0;
-        loop {
-            if cancelled() {
-                return Err("image loading cancelled".into());
-            }
-            let row = if pass.is_empty() {
-                &mut pixels[y * stride..]
-            } else {
-                &mut pass
-            };
-            match self.reader.read_row(row)? {
-                None => break,
-                Some(png::InterlaceInfo::Null(_)) => y += 1,
-                Some(png::InterlaceInfo::Adam7(info)) => {
-                    let bits = color.samples() as u8 * 8;
-                    png::expand_interlaced_row(pixels, stride, &pass, &info, bits);
-                }
-            }
-        }
-        if color == png::ColorType::GrayscaleAlpha {
-            expand_gray(pixels, pixels.len() / 4);
-        }
-        Ok(())
-    }
     /// Decodes the next row and returns its image row, first column and column step.
     fn row(&mut self, row: &mut [u8]) -> Result<Option<(u32, u32, u32)>> {
         if self.reader.read_row(row)?.is_none() {
@@ -216,20 +187,19 @@ impl<R: BufRead + Seek> Png<R> {
         }
         Ok(Some((y, x, dx)))
     }
-    fn orientation(&mut self) -> Result<Orientation> {
+    /// Reads the metadata after the pixels.
+    fn finish(&mut self) -> Result<()> {
+        let finished = self.reader.finish();
         // Later frames cannot change the APNG poster, so their damage must not reject it.
         if self.reader.info().animation_control.is_none() {
-            self.reader.finish()?;
-        } else {
-            let _ = self.reader.finish();
+            finished?;
         }
-        Ok(self
-            .reader
-            .info()
-            .exif_metadata
-            .as_deref()
+        Ok(())
+    }
+    fn orientation(&self) -> Orientation {
+        (self.reader.info().exif_metadata.as_deref())
             .and_then(Orientation::from_exif_chunk)
-            .unwrap_or(Orientation::NoTransforms))
+            .unwrap_or(Orientation::NoTransforms)
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::{Result, codec_ffi::*, color::Profile, shm::Pixels};
+use crate::{Result, codec_ffi::*, shm::Pixels};
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     fs::File,
@@ -35,21 +35,6 @@ unsafe extern "C" fn photoshop_progress(
     MagickBooleanType::from(!unsafe { (&*context.cast::<&dyn Fn() -> bool>())() })
 }
 
-fn srgb_profile() -> Result<Vec<u8>> {
-    let profile = Profile::srgb()?;
-    let mut size = 0;
-    if unsafe { cmsSaveProfileToMem(profile.0.as_ptr(), null_mut(), &mut size) } == 0 {
-        return Err("cannot size sRGB profile".into());
-    }
-    let mut bytes = vec![0; size as usize];
-    if unsafe { cmsSaveProfileToMem(profile.0.as_ptr(), bytes.as_mut_ptr().cast(), &mut size) } == 0
-    {
-        return Err("cannot save sRGB profile".into());
-    }
-    bytes.truncate(size as usize);
-    Ok(bytes)
-}
-
 fn photoshop(file: File, pixels: &mut Pixels, cancel: &dyn Fn() -> bool) -> Result<()> {
     static INIT: Once = Once::new();
     INIT.call_once(|| unsafe { MagickWandGenesis() });
@@ -83,7 +68,7 @@ fn photoshop(file: File, pixels: &mut Pixels, cancel: &dyn Fn() -> bool) -> Resu
             MagickTransformImageColorspace(handle, ColorspaceType_sRGBColorspace)
         } else {
             MagickRelinquishMemory(embedded.cast());
-            let profile = srgb_profile()?;
+            let profile = moxcms::ColorProfile::new_srgb().encode()?;
             MagickProfileImage(
                 handle,
                 c"icc".as_ptr(),
@@ -177,9 +162,7 @@ pub fn load(mut file: File, limit: usize, cancel: &dyn Fn() -> bool) -> Result<O
         }
         let h = u32::from_be_bytes(header[14..18].try_into()?);
         let w = u32::from_be_bytes(header[18..22].try_into()?);
-        if u64::from(w) * u64::from(h) > limit as u64 / 4 {
-            return Err("image exceeds the decoded memory budget".into());
-        }
+        crate::check_size((w, h), limit)?;
         let mut pixels = Pixels::new(w.try_into()?, h.try_into()?)?;
         file.rewind()?;
         photoshop(file, &mut pixels, cancel)?;
@@ -189,55 +172,10 @@ pub fn load(mut file: File, limit: usize, cancel: &dyn Fn() -> bool) -> Result<O
     }
 }
 
-pub fn extension(extension: &str) -> bool {
-    matches!(
-        extension,
-        "heic"
-            | "heif"
-            | "heics"
-            | "heifs"
-            | "hif"
-            | "avifs"
-            | "psd"
-            | "psb"
-            | "3fr"
-            | "ari"
-            | "arw"
-            | "bay"
-            | "cap"
-            | "cr2"
-            | "cr3"
-            | "crw"
-            | "dcr"
-            | "dcs"
-            | "dng"
-            | "erf"
-            | "fff"
-            | "gpr"
-            | "iiq"
-            | "k25"
-            | "kdc"
-            | "mdc"
-            | "mef"
-            | "mos"
-            | "mrw"
-            | "nef"
-            | "nrw"
-            | "obm"
-            | "orf"
-            | "pef"
-            | "ptx"
-            | "pxn"
-            | "raf"
-            | "raw"
-            | "rdc"
-            | "rw2"
-            | "rwl"
-            | "rwz"
-            | "sr2"
-            | "srf"
-            | "srw"
-            | "sti"
-            | "x3f"
-    )
-}
+/// Extensions of formats Perch detects by content that the image crate does not know.
+pub const EXTENSIONS: &[&str] = &[
+    "svg", "svgz", "heic", "heif", "heics", "heifs", "hif", "avifs", "psd", "psb", "3fr", "ari",
+    "arw", "bay", "cap", "cr2", "cr3", "crw", "dcr", "dcs", "dng", "erf", "fff", "gpr", "iiq",
+    "k25", "kdc", "mdc", "mef", "mos", "mrw", "nef", "nrw", "obm", "orf", "pef", "ptx", "pxn",
+    "raf", "raw", "rdc", "rw2", "rwl", "rwz", "sr2", "srf", "srw", "sti", "x3f",
+];

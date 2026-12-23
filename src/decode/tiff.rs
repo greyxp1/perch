@@ -6,49 +6,15 @@ use crate::{
         TIFFReadDirectory, TIFFReadRGBAImageOriented, TIFFReadRGBAStripExt, TIFFReadRGBATileExt,
         TIFFReadScanline, TIFFSetField, TIFFSetSubDirectory,
     },
+    overview::Rasterizer,
     shm::Pixels,
 };
-use image::{DynamicImage, metadata::Orientation};
 use std::{
     fs::File,
-    io::{BufRead, Seek},
     os::fd::{AsRawFd, IntoRawFd},
 };
 
 impl Pixels {
-    /// Decodes chunky RGB8 with the Rust decoder, or returns `None` for the generic path.
-    pub(super) fn tiff_rgb8(
-        reader: &mut (impl BufRead + Seek),
-        limit: usize,
-    ) -> Result<Option<Self>> {
-        let mut decoder =
-            tiff::decoder::Decoder::new(&mut *reader)?.with_limits(tiff_limits(limit));
-        if decoder.colortype()? == tiff::ColorType::RGB(8)
-            && decoder
-                .find_tag_unsigned::<u16>(tiff::tags::Tag::PlanarConfiguration)?
-                .unwrap_or(1)
-                == 1
-        {
-            let (width, height) = decoder.dimensions()?;
-            let orientation = decoder
-                .find_tag(tiff::tags::Tag::Orientation)?
-                .and_then(|v| Orientation::from_exif(v.into_u16().ok()?.try_into().ok()?))
-                .unwrap_or(Orientation::NoTransforms);
-            if let tiff::decoder::DecodingResult::U8(bytes) = decoder.read_image()? {
-                let image = DynamicImage::ImageRgb8(
-                    image::RgbImage::from_raw(width, height, bytes).ok_or("invalid TIFF size")?,
-                );
-                let profile = decoder
-                    .find_tag(tiff::tags::Tag::IccProfile)?
-                    .map(|v| v.into_u8_vec())
-                    .transpose()?;
-                return Self::oriented_raster(image, profile.as_deref(), orientation).map(Some);
-            }
-            return Err("invalid TIFF samples".into());
-        }
-        Ok(None)
-    }
-
     pub fn tiff(tiff: Tiff, size: (u32, u32)) -> Result<Self> {
         let mut pixels = Self::new(size.0.try_into()?, size.1.try_into()?)?;
         let decoded = unsafe {
@@ -70,14 +36,6 @@ impl Pixels {
         pixels.apply_color(tiff.color()?, true)?;
         Ok(pixels)
     }
-}
-
-fn tiff_limits(bytes: usize) -> tiff::decoder::Limits {
-    let mut limits = tiff::decoder::Limits::default();
-    limits.decoding_buffer_size = bytes;
-    limits.intermediate_buffer_size = bytes;
-    limits.ifd_value_size = bytes;
-    limits
 }
 
 struct Chunk<'a> {
@@ -218,58 +176,27 @@ impl Tiff {
                 && TIFFRGBAImageOK(self.0, message.as_mut_ptr()) == 1
         }
     }
+    /// Decodes `rect` of the current directory into `size` pixels.
     pub fn region(
-        &mut self,
-        rect: (u32, u32, u32, u32),
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Pixels> {
-        let (left, top, right, bottom) = rect;
-        let mut out = Pixels::new((right - left).try_into()?, (bottom - top).try_into()?)?;
-        self.visit(rect, cancelled, |tile| {
-            let start = tile.x.max(left);
-            let end = tile.x.saturating_add(tile.width).min(right);
-            for (y, row) in tile.rows(top, bottom) {
-                let row = &row[(start - tile.x) as usize * 4..(end - tile.x) as usize * 4];
-                let offset =
-                    ((y - top) as usize * (right - left) as usize + (start - left) as usize) * 4;
-                out.mapping[offset..offset + row.len()].copy_from_slice(row);
-            }
-            Ok(())
-        })?;
-        out.apply_color(self.color()?, true)?;
-        Ok(out)
-    }
-    pub fn overview(
         &mut self,
         rect: (u32, u32, u32, u32),
         size: (u32, u32),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Pixels> {
-        let mut overview = crate::overview::Overview::new(rect, size, !self.tiled())?;
+        let mut raster = Rasterizer::new(rect, size, !self.tiled())?;
         self.visit(rect, cancelled, |tile| {
-            if let Some(pixel) = tile.solid {
-                overview.solid(
-                    (
-                        tile.x,
-                        tile.y,
-                        tile.x.saturating_add(tile.width),
-                        tile.y.saturating_add(tile.height),
-                    ),
-                    pixel,
-                );
+            if let (Rasterizer::Reduced(overview), Some(pixel)) = (&mut raster, tile.solid) {
+                let right = tile.x.saturating_add(tile.width);
+                let bottom = tile.y.saturating_add(tile.height);
+                overview.solid((tile.x, tile.y, right, bottom), pixel);
             } else {
                 for (y, row) in tile.rows(rect.1, rect.3) {
-                    // A mixed single-row chunk is a mixed row.
-                    if tile.height == 1 {
-                        overview.mixed(tile.x, y, row.as_chunks().0)?;
-                    } else {
-                        overview.row(tile.x, y, row)?;
-                    }
+                    raster.row(tile.x, y, row)?;
                 }
             }
             Ok(())
         })?;
-        let mut out = overview.finish()?;
+        let mut out = raster.finish()?;
         out.apply_color(self.color()?, true)?;
         Ok(out)
     }
@@ -324,9 +251,7 @@ impl Tiff {
         rgba.try_reserve_exact(width as usize)?;
         rgba.resize(width as usize, [0_u8; 4]);
         for y in rect.1 / rows * rows..rect.3 {
-            if cancelled() {
-                return Err("image loading cancelled".into());
-            }
+            crate::check_live(cancelled)?;
             if unsafe { TIFFReadScanline(self.0, row.as_mut_ptr().cast(), y, 0) } != 1 {
                 return Err("cannot decode TIFF row".into());
             }
@@ -432,9 +357,7 @@ impl Tiff {
         let mut solid = None;
         for y in (top / th..=(bottom - 1) / th).map(|y| y * th) {
             for x in (left / tw..=(right - 1) / tw).map(|x| x * tw) {
-                if cancelled() {
-                    return Err("image loading cancelled".into());
-                }
+                crate::check_live(cancelled)?;
                 let index = (y / th)
                     .checked_mul(w.div_ceil(tw))
                     .and_then(|i| i.checked_add(x / tw))

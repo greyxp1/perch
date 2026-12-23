@@ -1,24 +1,19 @@
-use crate::codec_ffi::{
-    cmsColorSpaceSignature_cmsSigCmykData as CMYK, cmsColorSpaceSignature_cmsSigGrayData as GRAY,
-    cmsColorSpaceSignature_cmsSigRgbData as RGB,
-};
 #[cfg(panic = "abort")]
 compile_error!("JPEG error handling requires panic unwinding");
 
 use crate::{
     Result,
     codec_ffi::{self, *},
-    color::Profile,
+    color::Transform,
     overview::Rasterizer,
     shm::Pixels,
 };
 use image::{ImageDecoder, ImageFormat, ImageReader};
+use moxcms::DataColorSpace;
 use std::{
-    ffi::c_void,
     io::{BufRead, Cursor, Read, Seek},
     mem::{MaybeUninit, size_of, transmute},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    ptr::{NonNull, null_mut},
 };
 
 impl Pixels {
@@ -32,15 +27,13 @@ impl Pixels {
     ) -> Result<Self> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
-        if cancelled() {
-            return Err("image loading cancelled".into());
-        }
+        crate::check_live(cancelled)?;
         Self::encoded(&bytes, format, |header| {
             if header.dimensions() != expected {
                 return Err("image changed while open".into());
             }
             if format == ImageFormat::Jpeg {
-                decode_jpeg(&bytes, expected, (1, 1), rect, size, cancelled)
+                decode_jpeg(&bytes, header, (1, 1), rect, size, cancelled)
             } else {
                 Self::webp(&bytes, rect, size, true, header)
             }
@@ -57,9 +50,7 @@ impl Pixels {
         reader.read_to_end(&mut bytes)?;
         let decoded = Self::encoded(&bytes, format, |header| {
             let (w, h) = header.dimensions();
-            if u64::from(w) * u64::from(h) > limit as u64 / 4 {
-                return Err("image exceeds the decoded memory budget".into());
-            }
+            crate::check_size((w, h), limit)?;
             if format == ImageFormat::Jpeg {
                 // libjpeg-turbo supports every k/8 reduction from 1/8 through 1.
                 let numerator = (1_u32..=8)
@@ -80,7 +71,7 @@ impl Pixels {
                     };
                 decode_jpeg(
                     &bytes,
-                    (w, h),
+                    header,
                     (numerator, 8),
                     (0, 0, scaled.0, scaled.1),
                     size,
@@ -96,7 +87,9 @@ impl Pixels {
             }
         });
         match decoded {
-            Err(_) if !cancelled() => Self::decode(Cursor::new(bytes), format, limit),
+            Err(_) if !cancelled() => {
+                Self::decoded(super::decoder(Cursor::new(bytes), Some(format), limit)?)
+            }
             decoded => decoded,
         }
     }
@@ -184,8 +177,6 @@ impl Drop for Jpeg {
     }
 }
 
-handle! { Transform(c_void) = cmsDeleteTransform; }
-
 struct DecodeFailed;
 unsafe extern "C-unwind" fn fail(_: j_common_ptr) {
     resume_unwind(Box::new(DecodeFailed));
@@ -199,45 +190,17 @@ unsafe extern "C-unwind" fn progress(jpeg: j_common_ptr) {
     }
 }
 
-fn color(jpeg: &mut jpeg_decompress_struct, cmyk: bool) -> Option<Transform> {
-    let (mut bytes, mut len) = (null_mut(), 0);
-    if unsafe { jpeg_read_icc_profile(jpeg, &mut bytes, &mut len) } == 0 {
-        return None;
-    }
-    let src = unsafe { NonNull::new(cmsOpenProfileFromMem(bytes.cast(), len)).map(Profile) };
-    unsafe { libc::free(bytes.cast()) };
-    let src = src?;
-    let dst = Profile::srgb().ok()?;
-    let format = match unsafe { cmsGetColorSpace(src.0.as_ptr()) } {
-        CMYK if cmyk => PerchCmsFormat_CMYK8,
-        RGB if !cmyk => PerchCmsFormat_RGBA8,
-        GRAY if jpeg.jpeg_color_space == J_COLOR_SPACE_JCS_GRAYSCALE => PerchCmsFormat_GRAY8,
-        _ => return None,
-    };
-    let transform = Transform(NonNull::new(unsafe {
-        cmsCreateTransform(
-            src.0.as_ptr(),
-            format,
-            dst.0.as_ptr(),
-            PerchCmsFormat_RGBA8,
-            INTENT_RELATIVE_COLORIMETRIC,
-            0,
-        )
-    })?);
-    if format == PerchCmsFormat_GRAY8 {
-        jpeg.out_color_space = J_COLOR_SPACE_JCS_GRAYSCALE;
-    }
-    Some(transform)
-}
-
 fn decode_jpeg(
     bytes: &[u8],
-    expected: (u32, u32),
+    header: &mut dyn ImageDecoder,
     scale: (u32, u32),
     rect: (u32, u32, u32, u32),
     size: (u32, u32),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Pixels> {
+    let expected = header.dimensions();
+    let profile = (header.icc_profile().ok().flatten())
+        .and_then(|bytes| moxcms::ColorProfile::new_from_slice(&bytes).ok());
     let mut error = MaybeUninit::<jpeg_error_mgr>::uninit();
     // Before creation libjpeg requires a zeroed struct with an initialized error manager.
     let mut jpeg = Jpeg(unsafe { std::mem::zeroed() });
@@ -270,7 +233,6 @@ fn decode_jpeg(
                 size_of::<jpeg_decompress_struct>(),
             );
             jpeg_mem_src(jpeg, bytes.as_ptr(), bytes.len() as _);
-            jpeg_save_markers(jpeg, (JPEG_APP0 + 2) as i32, 0xffff);
             jpeg_read_header(jpeg, 1);
         }
         if (jpeg.image_width, jpeg.image_height) != expected {
@@ -286,7 +248,13 @@ fn decode_jpeg(
         } else {
             J_COLOR_SPACE_JCS_EXT_RGBA
         };
-        let transform = color(jpeg, cmyk);
+        let mut color = profile
+            .filter(|profile| match profile.color_space {
+                DataColorSpace::Cmyk => cmyk,
+                DataColorSpace::Rgb => !cmyk,
+                _ => jpeg.jpeg_color_space == J_COLOR_SPACE_JCS_GRAYSCALE,
+            })
+            .and_then(|profile| Transform::profile(profile).ok());
         jpeg.client_data = (&cancelled as *const &dyn Fn() -> bool).cast_mut().cast();
         jpeg.progress = &mut monitor;
         unsafe { jpeg_start_decompress(jpeg) };
@@ -306,14 +274,6 @@ fn decode_jpeg(
         }
         let stride = width as usize * 4;
         let mut row = vec![0; if out.is_some() { 0 } else { stride }];
-        let mut raw = vec![
-            0;
-            if jpeg.out_color_space == J_COLOR_SPACE_JCS_EXT_RGBA {
-                0
-            } else {
-                stride
-            }
-        ];
         while jpeg.output_scanline < top {
             let n = (top - jpeg.output_scanline).min(128);
             if unsafe { jpeg_skip_scanlines(jpeg, n) } != n || cancelled() {
@@ -327,52 +287,30 @@ fn decode_jpeg(
             } else {
                 &mut row
             };
-            let mut src = if raw.is_empty() {
-                dst.as_mut_ptr()
-            } else {
-                raw.as_mut_ptr()
-            };
-            if unsafe { jpeg_read_scanlines(jpeg, &mut src, 1) } != 1 {
+            if unsafe { jpeg_read_scanlines(jpeg, &mut dst.as_mut_ptr(), 1) } != 1 {
                 return Err("cannot read JPEG row".into());
             }
-            if let Some(transform) = &transform {
-                if cmyk && jpeg.saw_Adobe_marker != 0 {
-                    for value in &mut raw {
-                        *value = 255 - *value;
-                    }
+            // Adobe files store inverted CMYK, which only profiles need the right way around.
+            if cmyk && (jpeg.saw_Adobe_marker != 0) == color.is_some() {
+                for value in dst.iter_mut() {
+                    *value = 255 - *value;
                 }
-                unsafe {
-                    cmsDoTransform(
-                        transform.0.as_ptr(),
-                        src.cast(),
-                        dst.as_mut_ptr().cast(),
-                        width,
-                    )
-                };
+            }
+            if let Some(color) = &mut color {
+                color.apply(dst, false)?;
+            }
+            if cmyk {
                 for pixel in dst.as_chunks_mut::<4>().0 {
+                    if color.is_none() {
+                        let k = u16::from(pixel[3]);
+                        for c in &mut pixel[..3] {
+                            *c = ((u16::from(*c) * k + 127) / 255) as u8;
+                        }
+                    }
                     pixel[3] = 255;
                 }
-            } else if cmyk {
-                for (dst, src) in dst
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(raw.as_chunks::<4>().0)
-                {
-                    for c in 0..3 {
-                        let (v, k) = if jpeg.saw_Adobe_marker != 0 {
-                            (src[c], src[3])
-                        } else {
-                            (255 - src[c], 255 - src[3])
-                        };
-                        dst[c] = ((u16::from(v) * u16::from(k) + 127) / 255) as u8;
-                    }
-                    dst[3] = 255;
-                }
             }
-            if cancelled() {
-                return Err("image loading cancelled".into());
-            }
+            crate::check_live(cancelled)?;
             if out.is_none() {
                 raster.row(x, y, dst)?;
             }
@@ -386,27 +324,4 @@ fn decode_jpeg(
         Err(e) if e.is::<DecodeFailed>() => Err("cannot decode JPEG region".into()),
         Err(e) => resume_unwind(e),
     }
-}
-
-pub fn webp_info(bytes: &[u8]) -> Result<((u32, u32), bool)> {
-    let mut features = std::mem::MaybeUninit::<codec_ffi::WebPBitstreamFeatures>::uninit();
-    let features = unsafe {
-        if codec_ffi::WebPGetFeaturesInternal(
-            bytes.as_ptr(),
-            bytes.len(),
-            features.as_mut_ptr(),
-            codec_ffi::WEBP_DECODER_ABI_VERSION as i32,
-        ) != codec_ffi::VP8StatusCode_VP8_STATUS_OK
-        {
-            return Err("invalid WebP header".into());
-        }
-        features.assume_init()
-    };
-    if features.width <= 0 || features.height <= 0 {
-        return Err("invalid WebP dimensions".into());
-    }
-    Ok((
-        (features.width as u32, features.height as u32),
-        features.has_animation != 0,
-    ))
 }

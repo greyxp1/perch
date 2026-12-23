@@ -371,7 +371,7 @@ fn avif_preview(
         Some(image::ImageFormat::Avif),
         limit,
     )?;
-    let image = crate::color::convert_with(image::DynamicImage::from_decoder(decoder)?, color)?;
+    let image = crate::color::convert(image::DynamicImage::from_decoder(decoder)?, color)?;
     Ok(Some(Pixels::raster(image)?))
 }
 
@@ -380,9 +380,7 @@ pub(super) fn preview(file: File, kind: Kind, limit: usize) -> Result<(Pixels, b
     if !context.has_sequence() {
         let poster = context.poster()?;
         let (width, height) = poster.size();
-        if u64::from(width) * u64::from(height) > limit as u64 / 4 {
-            return Err("image exceeds the decoded memory budget".into());
-        }
+        crate::check_size((width, height), limit)?;
         let profile = poster.icc()?;
         if matches!(kind, Kind::Avif)
             && let Some(pixels) = avif_preview(&file, &poster, profile.as_deref(), limit)?
@@ -408,9 +406,7 @@ pub(super) fn preview(file: File, kind: Kind, limit: usize) -> Result<(Pixels, b
     heif_result(unsafe {
         heif::heif_track_get_image_resolution(frames.track.0.as_ptr(), &mut width, &mut height)
     })?;
-    if u64::from(width) * u64::from(height) > limit as u64 / 4 {
-        return Err("image exceeds the decoded memory budget".into());
-    }
+    crate::check_size((width.into(), height.into()), limit)?;
     // Playback is opt-in. Prefer a matching primary poster without starting the sequence decoder.
     if matches!(kind, Kind::Avif)
         && let Ok(poster) = frames.context.poster()
