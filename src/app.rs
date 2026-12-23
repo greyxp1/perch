@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     os::fd::OwnedFd,
     path::PathBuf,
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use wayland_client::{
@@ -25,7 +25,7 @@ use wayland_protocols::{
     wp::viewporter::client::{wp_viewport, wp_viewporter},
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
-use worker::{Action, Done, Job, Output, Step, Token, Worker};
+use worker::{Action, Done, Job, Output, Step, Ticket, Token, Worker};
 use xkb::keysyms;
 use xkbcommon::xkb;
 
@@ -104,9 +104,6 @@ impl Pin {
     fn neighbor(&self, direction: isize) -> usize {
         (self.index as isize + direction).rem_euclid(self.paths.len() as isize) as usize
     }
-    fn generation(&self) -> u64 {
-        self.token.load(Ordering::Relaxed)
-    }
     fn invalidate(&mut self) {
         if self.work == Work::Loading {
             return;
@@ -138,12 +135,6 @@ impl Pin {
     fn fit_in(&self, area: (i32, i32), margin: f64) -> f64 {
         fit_in(self.source.size, area, margin)
     }
-    fn center_image(&mut self) {
-        self.center = (
-            f64::from(self.source.size.0) / 2.0,
-            f64::from(self.source.size.1) / 2.0,
-        );
-    }
     fn size_to_zoom(&mut self) {
         self.size = scaled(self.source.size, self.zoom);
     }
@@ -151,26 +142,21 @@ impl Pin {
         self.zoom = self.fit();
         self.size_to_zoom();
         (self.inspect, self.motion) = (false, None);
-        self.center_image();
+        self.center = self.half();
     }
     fn constraints(&self) {
         self.toplevel.set_min_size(self.size.0, self.size.1);
         self.toplevel.set_max_size(self.size.0, self.size.1);
     }
     fn clamp_center(&mut self) {
-        let (sw, sh) = (f64::from(self.source.size.0), f64::from(self.source.size.1));
-        let x = f64::from(self.size.0) / self.zoom / 2.0;
-        let y = f64::from(self.size.1) / self.zoom / 2.0;
-        self.center.0 = if x * 2.0 >= sw {
-            sw / 2.0
-        } else {
-            self.center.0.clamp(x, sw - x)
+        let clamp = |center: f64, image: u32, window: i32| {
+            let (half, margin) = (f64::from(image) / 2.0, f64::from(window) / self.zoom / 2.0);
+            center.clamp(margin.min(half), (half * 2.0 - margin).max(half))
         };
-        self.center.1 = if y * 2.0 >= sh {
-            sh / 2.0
-        } else {
-            self.center.1.clamp(y, sh - y)
-        };
+        self.center = (
+            clamp(self.center.0, self.source.size.0, self.size.0),
+            clamp(self.center.1, self.source.size.1, self.size.1),
+        );
     }
     fn view(&self) -> View {
         if self.inspect {
@@ -260,7 +246,7 @@ impl App {
             id,
             Pending {
                 fd,
-                token: worker::token(),
+                token: Token::default(),
                 state: PendingState::Queued(Arc::new(request)),
             },
         );
@@ -301,7 +287,7 @@ impl App {
             index,
             loaded_index: index,
             direction: 1,
-            token: worker::token(),
+            token: Token::default(),
             size: (1, 1),
             bounds: (1920, 1080),
             zoom: 1.0,
@@ -369,7 +355,7 @@ impl App {
             .map(|step| pin.paths[pin.neighbor(pin.direction * step as isize)].clone())
             .collect();
         let screen = (pin.bounds, pin.scale);
-        (self.worker.as_ref().unwrap()).ahead(id, &pin.token, paths, screen);
+        (self.worker.as_ref().unwrap()).ahead(id, Ticket::new(&pin.token), paths, screen);
     }
     fn navigate(&mut self, id: u64, direction: isize) {
         let Some(pin) = self.pins.get_mut(&id) else {
@@ -393,8 +379,7 @@ impl App {
         // The queue retains only the latest request for this pin.
         if !self.worker.as_ref().unwrap().submit(Job {
             id,
-            generation: pin.generation(),
-            token: pin.token.clone(),
+            ticket: Ticket::new(&pin.token),
             action: Action::Load(input),
         }) {
             pin.work = Work::Idle;
@@ -442,7 +427,7 @@ impl App {
                 pin.inspect = !pin.inspect;
                 pin.motion = None;
                 pin.zoom = pin.fit_in(pin.size, 1.0);
-                pin.center_image();
+                pin.center = pin.half();
                 pin.redraw = true;
                 pin.invalidate();
                 pin.title();
@@ -464,7 +449,7 @@ impl App {
                 };
                 if pin.inspect {
                     pin.motion = None;
-                    pin.center_image();
+                    pin.center = pin.half();
                     pin.clamp_center();
                     pin.redraw = true;
                 } else {
@@ -506,7 +491,7 @@ impl App {
             let Some(pin) = self
                 .pins
                 .get_mut(&id)
-                .filter(|p| p.generation() == generation)
+                .filter(|p| Ticket::new(&p.token).generation == generation)
             else {
                 continue;
             };
@@ -656,8 +641,7 @@ impl App {
             if let PendingState::Queued(inputs) = &pending.state
                 && worker.submit(Job {
                     id,
-                    generation: 0,
-                    token: pending.token.clone(),
+                    ticket: Ticket::new(&pending.token),
                     action: Action::Open(inputs.clone()),
                 })
             {
@@ -682,8 +666,7 @@ impl App {
                 };
                 if worker.submit(Job {
                     id,
-                    generation: pin.generation(),
-                    token: pin.token.clone(),
+                    ticket: Ticket::new(&pin.token),
                     action: Action::Render {
                         source: pin.source.clone(),
                         view: pin.view(),

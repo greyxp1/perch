@@ -58,13 +58,7 @@ macro_rules! dispatch {
                 _: &Connection,
                 qh: &QueueHandle<Self>,
             ) {
-                let handler: fn(
-                    &mut Self,
-                    &$proxy,
-                    <$proxy as Proxy>::Event,
-                    &$data,
-                    &QueueHandle<Self>,
-                ) = $handler;
+                let handler: fn(&mut Self, &$proxy, _, &$data, &QueueHandle<Self>) = $handler;
                 handler(state, proxy, event, data, qh);
             }
         }
@@ -136,16 +130,9 @@ dispatch!(
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
-                if let Some(seat) = state.seats.remove(&name) {
-                    if let Some(cursor) = seat.cursor {
-                        cursor.destroy();
-                    }
-                    if let Some(pointer) = seat.pointer {
-                        pointer.release();
-                    }
-                    if let Some(keyboard) = seat.keyboard {
-                        keyboard.release();
-                    }
+                if let Some(mut seat) = state.seats.remove(&name) {
+                    seat.release_pointer();
+                    seat.release_keyboard();
                     if let Some(offer) = seat.offer {
                         offer.destroy();
                     }
@@ -219,26 +206,14 @@ dispatch!(wl_seat::WlSeat, u32, |state, _, event, name, qh| {
                 seat.pointer = Some(pointer);
             }
         } else {
-            if let Some(cursor) = seat.cursor.take() {
-                cursor.destroy();
-            }
-            if let Some(pointer) = seat.pointer.take() {
-                pointer.release();
-            }
-            seat.pin = None;
-            seat.dragging = false;
+            seat.release_pointer();
         }
         if capabilities.contains(wl_seat::Capability::Keyboard) {
             if seat.keyboard.is_none() {
                 seat.keyboard = Some(seat.wl.get_keyboard(qh, *name));
             }
         } else {
-            if let Some(keyboard) = seat.keyboard.take() {
-                keyboard.release();
-            }
-            seat.key_pin = None;
-            seat.keys = None;
-            seat.repeating = None;
+            seat.release_keyboard();
         }
     }
 });
@@ -509,6 +484,24 @@ delegate_noop!(App: ignore wp_viewporter::WpViewporter);
 delegate_noop!(App: ignore wp_viewport::WpViewport);
 delegate_noop!(App: wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 delegate_noop!(App: wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
+
+impl Seat {
+    fn release_pointer(&mut self) {
+        if let Some(cursor) = self.cursor.take() {
+            cursor.destroy();
+        }
+        if let Some(pointer) = self.pointer.take() {
+            pointer.release();
+        }
+        (self.pin, self.dragging) = (None, false);
+    }
+    fn release_keyboard(&mut self) {
+        if let Some(keyboard) = self.keyboard.take() {
+            keyboard.release();
+        }
+        (self.key_pin, self.keys, self.repeating) = (None, None, None);
+    }
+}
 
 impl App {
     /// Shows whether dragging pans the image under the pointer of seat `name`.

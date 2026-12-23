@@ -89,7 +89,7 @@ impl Wheel {
 }
 
 impl Pin {
-    fn half(&self) -> (f64, f64) {
+    pub(super) fn half(&self) -> (f64, f64) {
         (
             f64::from(self.source.size.0) / 2.0,
             f64::from(self.source.size.1) / 2.0,

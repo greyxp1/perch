@@ -16,15 +16,28 @@ use std::{
 /// Bounds each speculative decode and all speculative sources and frames together.
 const CACHE_BYTES: usize = 128 * 1024 * 1024;
 pub(super) type Token = Arc<AtomicU64>;
-pub(super) fn token() -> Token {
-    Arc::new(AtomicU64::new(0))
+/// Work that stays live until its token is cancelled.
+#[derive(Clone, Default)]
+pub(super) struct Ticket {
+    token: Token,
+    pub(super) generation: u64,
 }
-pub(super) fn cancel(token: &Token) -> u64 {
-    let generation = token.fetch_add(1, Ordering::Relaxed) + 1;
+impl Ticket {
+    pub(super) fn new(token: &Token) -> Self {
+        Self {
+            token: token.clone(),
+            generation: token.load(Ordering::Relaxed),
+        }
+    }
+    fn live(&self) -> bool {
+        self.token.load(Ordering::Relaxed) == self.generation
+    }
+}
+pub(super) fn cancel(token: &Token) {
+    token.fetch_add(1, Ordering::Relaxed);
     // Locking first keeps a foreground wait on speculative work from missing the wakeup.
     drop(AHEAD.0.lock().unwrap());
     AHEAD.1.notify_all();
-    generation
 }
 #[derive(Clone, Copy)]
 pub(super) enum Step {
@@ -44,14 +57,10 @@ pub(super) enum Action {
 }
 pub(super) struct Job {
     pub(super) id: u64,
-    pub(super) generation: u64,
-    pub(super) token: Token,
+    pub(super) ticket: Ticket,
     pub(super) action: Action,
 }
 impl Job {
-    fn live(&self) -> bool {
-        self.token.load(Ordering::Relaxed) == self.generation
-    }
     fn priority(&self) -> u8 {
         match self.action {
             Action::Forget => 0,
@@ -82,17 +91,11 @@ pub(super) struct Done {
 }
 /// Upcoming paths of one pin, nearest first, and the screen they open on.
 struct Plan {
-    generation: u64,
-    token: Token,
+    ticket: Ticket,
     paths: Vec<PathBuf>,
     /// Paths no worker took yet, and whether each retries without concurrent reservations.
     pending: Vec<(PathBuf, bool)>,
     screen: Screen,
-}
-impl Plan {
-    fn live(&self) -> bool {
-        self.token.load(Ordering::Relaxed) == self.generation
-    }
 }
 type Screen = ((i32, i32), i32);
 type Stamp = (u64, u64, i64, i64);
@@ -117,15 +120,9 @@ impl Entry {
 struct Claim {
     key: u64,
     id: u64,
-    generation: u64,
-    token: Token,
+    ticket: Ticket,
     path: PathBuf,
     bytes: usize,
-}
-impl Claim {
-    fn live(&self) -> bool {
-        self.token.load(Ordering::Relaxed) == self.generation
-    }
 }
 /// Releases a claim and its reservation however its work ends.
 struct Held(u64);
@@ -168,22 +165,22 @@ impl Ahead {
                 return None;
             }
             let alone = self.claims.iter().all(|c| c.bytes == 0);
-            let (id, index) = (self.plans.iter())
-                .filter(|p| p.1.live())
-                .find_map(|(&id, p)| {
-                    if !alone && p.pending.first().is_some_and(|(_, retry)| *retry) {
-                        return None;
-                    }
-                    let index = p.pending.iter().position(|(path, retry)| {
-                        (alone || !retry)
-                            && !(self.claims.iter()).any(|c| c.live() && &c.path == path)
-                    });
-                    index.map(|index| (id, index))
-                })?;
+            let (id, index) =
+                (self.plans.iter())
+                    .filter(|p| p.1.ticket.live())
+                    .find_map(|(&id, p)| {
+                        if !alone && p.pending.first().is_some_and(|(_, retry)| *retry) {
+                            return None;
+                        }
+                        let index = p.pending.iter().position(|(path, retry)| {
+                            (alone || !retry)
+                                && !(self.claims.iter()).any(|c| c.ticket.live() && &c.path == path)
+                        });
+                        index.map(|index| (id, index))
+                    })?;
             let plan = self.plans.get_mut(&id).unwrap();
             let (path, retry) = plan.pending.remove(index);
-            let (token, generation, (bounds, scale)) =
-                (plan.token.clone(), plan.generation, plan.screen);
+            let (ticket, (bounds, scale)) = (plan.ticket.clone(), plan.screen);
             // A source cached without a frame had no room to render one.
             if (self.cache.iter()).any(|e| {
                 e.source.path() == Some(&path)
@@ -193,7 +190,7 @@ impl Ahead {
                 continue;
             }
             let headroom = CACHE_BYTES.saturating_sub(self.cached());
-            let others = (self.plans.values()).any(|p| p.live() && !p.pending.is_empty());
+            let others = (self.plans.values()).any(|p| p.ticket.live() && !p.pending.is_empty());
             let bytes = if retry || !others {
                 free
             } else {
@@ -203,8 +200,7 @@ impl Ahead {
             let claim = Claim {
                 key: self.keys,
                 id,
-                generation,
-                token,
+                ticket,
                 path,
                 bytes,
             };
@@ -220,7 +216,7 @@ fn take(input: &Input, live: impl Fn() -> bool) -> Option<Entry> {
     let path = input.path()?;
     let (lock, ready) = &*AHEAD;
     let mut ahead = lock.lock().unwrap();
-    while (ahead.claims.iter()).any(|c| c.live() && c.path == path) && live() {
+    while (ahead.claims.iter()).any(|c| c.ticket.live() && c.path == path) && live() {
         ahead = ready.wait(ahead).unwrap();
     }
     if !live() {
@@ -243,7 +239,7 @@ fn lookahead(swap: bool, workers: usize) {
         };
         drop(ahead);
         let path = &claim.path;
-        let cancelled = || !claim.live();
+        let cancelled = || !claim.ticket.live();
         let entry = (|| -> crate::Result<Entry> {
             // Stamping first makes a replacement during decoding look stale.
             let stamp = stamp(path).ok_or("cannot read image metadata")?;
@@ -272,8 +268,8 @@ fn lookahead(swap: bool, workers: usize) {
             })
         })();
         ahead = lock.lock().unwrap();
-        let current =
-            claim.live() && (ahead.plans.get(&claim.id)).is_some_and(|p| p.paths.contains(path));
+        let current = claim.ticket.live()
+            && (ahead.plans.get(&claim.id)).is_some_and(|p| p.paths.contains(path));
         match entry {
             Ok(entry) if current => {
                 ahead.cache.retain(|e| e.source.path() != Some(path));
@@ -318,12 +314,7 @@ impl Worker {
                         while jobs.is_empty() {
                             jobs = ready.wait(jobs).unwrap();
                         }
-                        let index = jobs
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|(_, j)| j.priority())
-                            .unwrap()
-                            .0;
+                        let index = (0..jobs.len()).min_by_key(|&i| jobs[i].priority()).unwrap();
                         let was_full = jobs.len() >= 32;
                         (jobs.remove(index).unwrap(), was_full)
                     };
@@ -331,7 +322,7 @@ impl Worker {
                     if was_full && notify.write_all(&[1]).is_err() {
                         break;
                     }
-                    if !job.live() {
+                    if !job.ticket.live() {
                         continue;
                     }
                     if matches!(job.action, Action::Forget) {
@@ -339,30 +330,27 @@ impl Worker {
                         continue;
                     }
                     let load = |input: &Input| {
-                        if let Some(entry) = take(input, || job.live()) {
+                        if let Some(entry) = take(input, || job.ticket.live()) {
                             return Ok(Some((entry.source, entry.frame)));
                         }
-                        if !job.live() {
+                        if !job.ticket.live() {
                             return Ok(None);
                         }
-                        Source::load(input.clone(), swap, usize::MAX, &|| !job.live())
+                        Source::load(input.clone(), swap, usize::MAX, &|| !job.ticket.live())
                             .map(|source| Some((source, None)))
                     };
                     let result = (|| -> crate::Result<Option<Output>> {
                         match &job.action {
                             Action::Open(request) => {
                                 let inputs = request.inputs()?;
-                                let paths = if inputs.len() == 1 {
-                                    inputs[0]
-                                        .path()
-                                        .map(document::neighbors)
-                                        .unwrap_or_default()
-                                } else {
-                                    inputs
-                                        .iter()
-                                        .filter_map(|i| i.path().map(|p| p.to_path_buf()))
-                                        .collect()
-                                };
+                                let mut paths: Vec<_> = inputs
+                                    .iter()
+                                    .filter_map(Input::path)
+                                    .map(Path::to_path_buf)
+                                    .collect();
+                                if let [path] = &paths[..] {
+                                    paths = document::neighbors(path);
+                                }
                                 let mut sources = Vec::with_capacity(inputs.len());
                                 for input in inputs.iter() {
                                     let Some((source, _)) = load(input)? else {
@@ -400,7 +388,8 @@ impl Worker {
                                     .get(&job.id)
                                     .filter(|a| Arc::ptr_eq(&a.source, source))
                                     .and_then(|a| a.current.as_ref());
-                                let frame = source.render(*view, current, swap, &|| !job.live())?;
+                                let frame =
+                                    source.render(*view, current, swap, &|| !job.ticket.live())?;
                                 Ok(Some(Output::Rendered {
                                     frame,
                                     view: *view,
@@ -411,7 +400,7 @@ impl Worker {
                             Action::Forget => unreachable!(),
                         }
                     })();
-                    if !job.live() {
+                    if !job.ticket.live() {
                         continue;
                     }
                     let Some(result) = result.map_err(|e| e.to_string()).transpose() else {
@@ -420,7 +409,7 @@ impl Worker {
                     if sender
                         .send(Done {
                             id: job.id,
-                            generation: job.generation,
+                            generation: job.ticket.generation,
                             result,
                         })
                         .is_err()
@@ -448,7 +437,7 @@ impl Worker {
     pub(super) fn submit(&self, job: Job) -> bool {
         let (lock, ready) = &*self.queue;
         let mut queue = lock.lock().unwrap();
-        queue.retain(|old| old.id != job.id && old.live());
+        queue.retain(|old| old.id != job.id && old.ticket.live());
         if queue.len() >= 32 && !matches!(job.action, Action::Forget) {
             return false;
         }
@@ -457,20 +446,18 @@ impl Worker {
         true
     }
     /// Retargets speculative work for pin `id` and evicts its entries outside `paths`.
-    pub(super) fn ahead(&self, id: u64, token: &Token, paths: Vec<PathBuf>, screen: Screen) {
+    pub(super) fn ahead(&self, id: u64, ticket: Ticket, paths: Vec<PathBuf>, screen: Screen) {
         let (lock, ready) = &*AHEAD;
         let mut ahead = lock.lock().unwrap();
-        let generation = token.load(Ordering::Relaxed);
         // Animation frames present without changing the plan, so its failures stay settled.
-        if (ahead.plans.get(&id))
-            .is_some_and(|p| (p.generation, &p.paths, p.screen) == (generation, &paths, screen))
-        {
+        if (ahead.plans.get(&id)).is_some_and(|p| {
+            (p.ticket.generation, &p.paths, p.screen) == (ticket.generation, &paths, screen)
+        }) {
             return;
         }
         (ahead.cache).retain(|e| e.id != id || paths.iter().any(|p| e.source.path() == Some(p)));
         let plan = Plan {
-            generation,
-            token: token.clone(),
+            ticket,
             pending: paths.iter().map(|p| (p.clone(), false)).collect(),
             paths,
             screen,
@@ -494,8 +481,7 @@ impl Worker {
         drop(ahead);
         let _ = self.submit(Job {
             id,
-            generation: 0,
-            token: token(),
+            ticket: Ticket::default(),
             action: Action::Forget,
         });
     }
