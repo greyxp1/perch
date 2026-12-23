@@ -33,15 +33,5 @@
         inherit (self.packages.${pkgs.stdenv.hostPlatform.system}.perch) PERCH_FALLBACK_FONT;
       };
     });
-
-    apps = eachSystem (pkgs: let
-      perch = {
-        type = "app";
-        program = nixpkgs.lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.perch;
-      };
-    in {
-      inherit perch;
-      default = perch;
-    });
   };
 }
