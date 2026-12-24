@@ -168,10 +168,17 @@ dispatch!(
     |state, surface, event, id, _| {
         if let xdg_surface::Event::Configure { serial } = event {
             surface.ack_configure(serial);
-            if let Some(pin) = state.pins.get_mut(id).filter(|pin| !pin.configured) {
+            let Some(pin) = state.pins.get_mut(id) else {
+                return;
+            };
+            if !pin.configured {
                 pin.configured = true;
                 pin.constraints();
                 pin.work = Work::Render;
+            } else if pin.buffer.is_some() {
+                // Compositors like Sway hold back layout changes until the acknowledged
+                // state is committed.
+                pin.surface.commit();
             }
         }
     }
