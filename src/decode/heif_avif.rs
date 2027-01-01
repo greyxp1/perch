@@ -407,7 +407,7 @@ pub(super) fn preview(file: File, kind: Kind, limit: usize) -> Result<(Pixels, b
         heif::heif_track_get_image_resolution(frames.track.0.as_ptr(), &mut width, &mut height)
     })?;
     crate::check_size((width.into(), height.into()), limit)?;
-    // Playback is opt-in. Prefer a matching primary poster without starting the sequence decoder.
+    // Prefer a matching primary poster without starting the sequence decoder.
     if matches!(kind, Kind::Avif)
         && let Ok(poster) = frames.context.poster()
         && poster.size() == (u32::from(width), u32::from(height))

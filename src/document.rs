@@ -524,6 +524,8 @@ pub struct Animation {
     frames: Frames<'static>,
     color: Option<crate::color::Transform>,
     remaining: Option<u32>,
+    /// Frames decoded since the last loop.
+    decoded: usize,
     pub current: Option<Arc<Frame>>,
     ended: bool,
 }
@@ -552,6 +554,7 @@ impl Animation {
             frames,
             color,
             remaining,
+            decoded: 0,
             current: None,
             ended: false,
         })
@@ -562,6 +565,12 @@ impl Animation {
         }
         let mut next = self.frames.next();
         if next.is_none() {
+            // Static GIFs also report infinite loops, which would redecode one frame forever.
+            if self.decoded == 1 {
+                self.ended = true;
+                return Ok(None);
+            }
+            self.decoded = 0;
             if let Some(n) = &mut self.remaining {
                 *n = n.saturating_sub(1);
                 if *n == 0 {
@@ -577,6 +586,7 @@ impl Animation {
             return Ok(None);
         };
         let frame = frame?;
+        self.decoded += 1;
         let (num, denom) = frame.delay().numer_denom_ms();
         let mut rgba = frame.into_buffer();
         let width = rgba.width() as usize;

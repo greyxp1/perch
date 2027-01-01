@@ -276,6 +276,7 @@ impl App {
             .path()
             .and_then(|path| paths.iter().position(|p| p == path))
             .unwrap_or(0);
+        let playing = source.playback.is_some();
         let mut pin = Pin {
             surface,
             xdg,
@@ -297,7 +298,7 @@ impl App {
             configured: false,
             work: Work::Render,
             request: Some(request),
-            playing: false,
+            playing,
             ended: false,
             next_frame: Instant::now(),
             callback: None,
@@ -372,7 +373,6 @@ impl App {
         pin.index = pin.neighbor(direction);
         pin.direction = direction;
         pin.work = Work::Loading;
-        pin.playing = false;
         pin.callback = None;
         pin.title();
         let input = Input::Path(pin.paths[pin.index].clone());
@@ -499,6 +499,9 @@ impl App {
             match result {
                 Ok(Output::Loaded(source, frame)) => {
                     pin.source = source;
+                    pin.playing = pin.source.playback.is_some();
+                    pin.next_frame = Instant::now();
+                    pin.shown = None;
                     pin.loaded_index = pin.index;
                     pin.ended = false;
                     pin.initial_size();
@@ -656,8 +659,13 @@ impl App {
                 pin.arm_callback(id, qh);
                 pin.surface.commit();
             }
-            let animate =
-                pin.playing && pin.visible && pin.callback.is_none() && pin.next_frame <= now;
+            // The still image comes first, so a broken animation cannot keep it from opening.
+            let animate = pin.playing
+                && pin.visible
+                && pin.request.is_none()
+                && pin.shown.is_some()
+                && pin.callback.is_none()
+                && pin.next_frame <= now;
             if pin.work == Work::Render || (pin.work == Work::Idle && animate) {
                 let step = if animate {
                     if pin.ended { Step::Restart } else { Step::Next }

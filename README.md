@@ -37,9 +37,9 @@ cat image.png | perch --stdin
 ```
 
 Perch loads images in the background and keeps one next decoded image up to
-64 MiB. Animation is opt-in. Input, decoding and playback have no memory cap.
-Temporary render regions remain bounded, and each pixel buffer must fit
-Wayland's 2 GiB limit. Large images stay within the window when showing original
+64 MiB. Animations play automatically. Input, decoding and playback have no
+memory cap. Temporary render regions remain bounded, and each pixel buffer must
+fit Wayland's 2 GiB limit. Large images stay within the window when showing original
 size, with inspection enabled for panning.
 
 HEIC/HEIF, JPEG XL, OpenEXR, Farbfeld, DDS, PCX, SGI, ICNS and XPM are also
