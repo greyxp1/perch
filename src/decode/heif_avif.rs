@@ -86,7 +86,12 @@ fn heif_decode(
         NonNull::new(unsafe { heif::heif_decoding_options_alloc() })
             .ok_or("could not allocate HEIF decode options")?,
     );
-    unsafe { options.0.as_mut().output_image_nclx_profile_passthrough = u8::from(passthrough) };
+    unsafe {
+        let options = options.0.as_mut();
+        options.output_image_nclx_profile_passthrough = u8::from(passthrough);
+        // Playback repeats the sequence itself.
+        options.ignore_sequence_editlist = 1;
+    }
     let mut output = null_mut();
     let status = decode(
         &mut output,
@@ -423,6 +428,13 @@ pub(super) fn frames(file: File) -> Result<(Frames<'static>, LoopCount)> {
     if !context.has_sequence() {
         return Err("image has no sequence".into());
     }
-    let frames = Frames::new(Box::new(HeifFrames::new(context)?));
-    Ok((frames, LoopCount::Finite(NonZeroU32::MIN)))
+    let frames = HeifFrames::new(context)?;
+    // Libheif also reports one play for files without a loop count and for endless files from
+    // ffmpeg, so only higher counts are finite.
+    let count = match unsafe { heif::heif_track_get_number_of_repetitions(frames.track.0.as_ptr()) }
+    {
+        0 | 1 | u32::MAX => LoopCount::Infinite,
+        n => LoopCount::Finite(NonZeroU32::new(n).unwrap()),
+    };
+    Ok((Frames::new(Box::new(frames)), count))
 }
