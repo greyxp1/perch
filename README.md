@@ -11,7 +11,7 @@ Your compositor must support xdg-shell v4 and viewporter.
 - Right click or Q: close the window
 - Left/right arrows: previous/next image, hold to repeat
 - Space: play or pause animation
-- Tab: toggle inspection, where left drag pans and the wheel zooms
+- Tab: toggle inspection, where the wheel zooms and left drag pans once zoomed in
 - Home: fit the image
 - End: show at original size
 - Ctrl+C: copy the image

@@ -137,6 +137,10 @@ impl Pin {
         let fit = self.fit_in(self.size, 1.0);
         (fit, (8.0 * fit).max(2.0))
     }
+    /// Whether inspection is zoomed in past the fit, leaving something to pan.
+    pub(super) fn zoomed(&self) -> bool {
+        self.inspect && self.zoom > self.zoom_range().0 * (1.0 + 1e-9)
+    }
     /// Zooms by `factor` from the visible view, keeping the image under `pointer` in place
     /// when zooming in and easing back toward the centered fit when zooming out.
     pub(super) fn zoom_by(&mut self, factor: f64, pointer: (f64, f64)) {

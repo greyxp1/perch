@@ -268,7 +268,7 @@ dispatch!(wl_pointer::WlPointer, u32, |state, _, event, name, _| {
                 if button == 0x110 {
                     if pressed == wl_pointer::ButtonState::Pressed {
                         if let Some(pin) = state.pins.get_mut(&id) {
-                            if pin.inspect {
+                            if pin.zoomed() {
                                 // Panning takes over from a zoom animation where it is.
                                 pin.stop();
                                 seat.dragging = true;
@@ -520,8 +520,7 @@ impl App {
         else {
             return;
         };
-        let zoomed = pin.inspect && pin.zoom > pin.zoom_range().0 * (1.0 + 1e-9);
-        let shape = match (zoomed, seat.dragging) {
+        let shape = match (pin.zoomed(), seat.dragging) {
             (true, true) => Shape::Grabbing,
             (true, false) => Shape::Grab,
             _ => Shape::Default,
